@@ -22,7 +22,7 @@ import static org.junit.Assert.assertEquals;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, qualifiers = "w412dp-h915dp",
-        manifest = "/home/hatch/workspace/televault/.build/build5/AndroidManifest.xml",
+        manifest = "/home/hatch/workspace/televault/.build/build7/AndroidManifest.xml",
         resourceDir = "/home/hatch/workspace/televault/app/src/main/res")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class RenderTest {
@@ -254,5 +254,73 @@ public class RenderTest {
         a.openPreview(items.get(2));
         ShadowLooper.idleMainLooper();
         shot(a, "test-render-preview-file.png");
+    }
+
+    /** v1.0.6: cold start shows persisted-index counts immediately (never
+     *  "1 file"), and a settled upload updates Home/Today live, keeping
+     *  the current screen and scroll position. */
+    @Test public void liveCountsFromLocalIndex() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        a.store.saveIdentity(1, 111, "Krishna", "+8801712345678");
+        // Seed the persisted local index: 100 photos + 16 videos = 116,
+        // exactly Krishna's real numbers when the bug showed "1 file".
+        for (int i = 0; i < 116; i++) {
+            IndexStore.Entry e = new IndexStore.Entry();
+            boolean video = i >= 100;
+            e.name = video ? "clip-" + i + ".mp4" : "photo-" + i + ".jpg";
+            e.size = 100000 + i;
+            e.folder = video ? "Download" : "DCIM/Camera";
+            e.uploadDate = System.currentTimeMillis() / 1000 - i * 3600;
+            e.messageId = 5000 + i;
+            e.fileId = 6000 + i;
+            e.kind = video ? "video" : "photo";
+            e.hash = "hash" + i;
+            IndexStore.upsertOne(a, e);
+        }
+        // Simulate cold start: no items in memory, wrong saved counts.
+        a.items = new ArrayList<>();
+        a.store.saveCounts(1, 1, 0, System.currentTimeMillis());
+        a.loadLocalIndexItems();
+        assertEquals(116, a.items.size());
+        a.screen = "home";
+        a.render();
+        ShadowLooper.idleMainLooper();
+        assertTrue("cold start total 116", hasText(a.content, "116"));
+        assertTrue("cold start photos", hasTextContaining(a.content, "100 items"));
+        assertTrue("cold start videos", hasTextContaining(a.content, "16 items"));
+
+        // One upload settles: counts move live, no Refresh, screen+scroll kept.
+        a.scrollView.scrollTo(0, 300);
+        int scrollBefore = a.scrollView.getScrollY();
+        a.store.recordUpload(); // Uploader does this before the callback
+        Uploader.Job job = new Uploader.Job(
+                new File(a.getCacheDir(), "new-photo.jpg"),
+                "new-photo.jpg", "DCIM/Camera");
+        a.handleJobSettled(true, job, 4200000, 9999, 8888);
+        ShadowLooper.idleMainLooper();
+        // coalesced render is delayed 350ms
+        Robolectric.getForegroundThreadScheduler()
+                .advanceBy(500, java.util.concurrent.TimeUnit.MILLISECONDS);
+        ShadowLooper.idleMainLooper();
+        assertEquals("screen kept", "home", a.screen);
+        assertEquals(117, a.items.size());
+        assertTrue("live total 117", hasText(a.content, "117"));
+        assertTrue("live photos 101", hasTextContaining(a.content, "101 items"));
+        assertTrue("live today count",
+                hasTextContaining(a.content, "Today: 1 / 50"));
+        assertEquals("scroll kept", scrollBefore, a.scrollView.getScrollY());
+
+        // A failed upload updates Needs attention count live too.
+        a.store.recordFailed("bad.mp4", "Download", 123,
+                "Upload stalled \u2014 skipped for now", "9|123|1", "");
+        Uploader.Job bad = new Uploader.Job(
+                new File(a.getCacheDir(), "bad.mp4"), "bad.mp4", "Download");
+        a.handleJobSettled(false, bad, 123, 0, 0);
+        Robolectric.getForegroundThreadScheduler()
+                .advanceBy(500, java.util.concurrent.TimeUnit.MILLISECONDS);
+        ShadowLooper.idleMainLooper();
+        assertEquals(117, a.items.size());
+        assertTrue("needs attention live",
+                hasTextContaining(a.content, "1 file needs attention"));
     }
 }

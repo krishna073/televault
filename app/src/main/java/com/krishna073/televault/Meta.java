@@ -314,6 +314,19 @@ public final class Meta {
         return "Phone";
     }
 
+    /** photo | video | file from the file name (live counts use this the
+     *  moment an upload lands, before any channel refresh). */
+    public static String kindForName(String name) {
+        String n = name == null ? "" : name.toLowerCase(java.util.Locale.US);
+        if (n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png")
+                || n.endsWith(".webp") || n.endsWith(".heic") || n.endsWith(".gif"))
+            return "photo";
+        if (n.endsWith(".mp4") || n.endsWith(".mov") || n.endsWith(".mkv")
+                || n.endsWith(".webm") || n.endsWith(".3gp"))
+            return "video";
+        return "file";
+    }
+
     public static boolean folderAutoEnabled(java.util.Set<String> disabled, String folder) {
         return disabled == null || !disabled.contains(folder);
     }

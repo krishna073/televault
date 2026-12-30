@@ -26,6 +26,11 @@ public final class Uploader {
         void onProgress(String text, int percent, int doneCount, int totalCount);
         void onFinished(int ok, int failed, boolean cancelled);
         default void onPausedDailyLimit() {}
+        /** One file settled (uploaded, failed or skipped): counts and lists
+         *  update live from this, without waiting for a channel refresh.
+         *  size/messageId/fileId are captured before cleanup. */
+        default void onJobSettled(boolean success, Job job, long size,
+                                  long messageId, int fileId) {}
     }
 
     private final android.content.Context ctx;
@@ -118,14 +123,18 @@ public final class Uploader {
             failed++;
             store.recordFailed(current.name, current.folder, 0,
                     "File could not be read", current.mediaKey, current.sourcePath);
-            cleanup(current); next(); return;
+            Job bad = current; current = null;
+            listener.onJobSettled(false, bad, 0, 0, 0);
+            cleanup(bad); next(); return;
         }
         if (Meta.tooBig(current.file.length())) {
             failed++;
             store.recordFailed(current.name, current.folder, current.file.length(),
                     "Over the 2 GB limit", current.mediaKey, current.sourcePath);
             listener.onProgress(Meta.shortName(current.name, 42) + " is over the 2 GB limit and was skipped.", 0, ok + failed, total);
-            cleanup(current); next(); return;
+            Job big = current; long bigSize = big.file.length(); current = null;
+            listener.onJobSettled(false, big, bigSize, 0, 0);
+            cleanup(big); next(); return;
         }
         listener.onProgress("Uploading " + Meta.shortName(current.name, 42)
                 + " (" + Meta.humanSize(current.file.length()) + ") …",
@@ -272,6 +281,8 @@ public final class Uploader {
                     job.file == null ? 0 : job.file.length(),
                     "Upload stalled \u2014 skipped for now",
                     job.mediaKey, job.sourcePath);
+            listener.onJobSettled(false, job,
+                    job.file == null ? 0 : job.file.length(), 0, 0);
             cleanup(job); // copy deleted; not marked done, listed for retry
         } else {
             queue.add(job); // retry after the rest of the queue
@@ -324,11 +335,7 @@ public final class Uploader {
             e.fileId = currentFileId;
             e.hash = done.hash == null ? "" : done.hash;
             e.mediaKey = done.mediaKey == null ? "" : done.mediaKey;
-            String lower = done.name == null ? "" : done.name.toLowerCase(java.util.Locale.US);
-            e.kind = (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")
-                    || lower.endsWith(".webp") || lower.endsWith(".heic")) ? "photo"
-                    : (lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".mkv")
-                    || lower.endsWith(".webm")) ? "video" : "file";
+            e.kind = Meta.kindForName(done.name);
             IndexStore.upsertOne(ctx, e);
             if (done.mediaKey != null) {
                 java.util.Set<String> md = store.mediaDone();
@@ -343,6 +350,9 @@ public final class Uploader {
                     done.mediaKey, done.sourcePath);
         }
         currentFailReason = "";
+        if (!wasCancel) listener.onJobSettled(success, done,
+                done.file == null ? 0 : done.file.length(),
+                currentMessageId, currentFileId);
         cleanup(done);
         if (wasCancel || cancelled) finish();
         else if (queue.isEmpty()) next();

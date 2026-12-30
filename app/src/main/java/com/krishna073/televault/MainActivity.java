@@ -95,7 +95,7 @@ public final class MainActivity extends Activity {
             String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (v != null && !v.isEmpty()) return v;
         } catch (Exception ignored) {}
-        return "1.0.4";
+        return "1.0.6";
     }
     long appVersionCode() {
         try {
@@ -107,6 +107,11 @@ public final class MainActivity extends Activity {
     String uploadText = "";
     long lastProgressRenderAt = 0;
     int lastProgressPercent = -2;
+    // Live count updates: coalesced re-renders that keep screen + scroll.
+    final android.os.Handler liveHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    boolean liveRenderPending = false;
+    long lastAutoRefreshAt = 0;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -115,6 +120,9 @@ public final class MainActivity extends Activity {
         new Thread(() -> PreviewCache.enforceCap(
                 PreviewCache.dir(this), PreviewCache.CAP_BYTES)).start();
         buildShell();
+        // Correct counts from the first frame: the persisted local index
+        // is shown immediately, never a wrong "1 file" until Refresh.
+        loadLocalIndexItems();
         int slot = store.activeSlot();
         if (store.hasCreds(slot)) {
             screen = "connecting";
@@ -331,7 +339,7 @@ public final class MainActivity extends Activity {
     void startTd(int slot) {
         if (td != null) td.close();
         uploader = null;
-        items = new ArrayList<>();
+        loadLocalIndexItems();
         td = new Td(this, store, slot, new Td.Listener() {
             @Override public void onAuthState(TdApi.AuthorizationState st) {
                 if (st instanceof TdApi.AuthorizationStateWaitPhoneNumber) {
@@ -354,9 +362,10 @@ public final class MainActivity extends Activity {
                 }
             }
             @Override public void onReady(long chatId) {
+                loadLocalIndexItems();
                 screen = "home";
                 render();
-                refreshItems();
+                refreshItems(false); // background, throttled; counts update live
                 BackupJob.schedule(MainActivity.this, store);
             }
             @Override public void onChannelProblem(String message) {
@@ -376,13 +385,16 @@ public final class MainActivity extends Activity {
                 // many times a second and rebuilding the screen each time
                 // makes the app feel stuck.
                 long now = System.currentTimeMillis();
-                if (screen.equals("home")
-                        && (now - lastProgressRenderAt >= 1000
-                        || percent != lastProgressPercent)) {
+                if (now - lastProgressRenderAt >= 500
+                        || percent != lastProgressPercent) {
                     lastProgressRenderAt = now;
                     lastProgressPercent = percent;
-                    render();
+                    scheduleLiveRender();
                 }
+            }
+            @Override public void onJobSettled(boolean success, Uploader.Job job, long size,
+                                     long messageId, int fileId) {
+                handleJobSettled(success, job, size, messageId, fileId);
             }
             @Override public void onFinished(int ok, int failed, boolean cancelled) {
                 uploadPercent = -1;
@@ -393,8 +405,8 @@ public final class MainActivity extends Activity {
                 // never counted in the daily file limit).
                 if (ok > 0 && !cancelled)
                     ChannelIndexSync.maybeSync(MainActivity.this, td, store, null);
-                refreshItems();
-                if (screen.equals("home") || screen.equals("gallery")) render();
+                scheduleLiveRender();
+                refreshItems(false);
             }
         });
         td.start();
@@ -555,7 +567,8 @@ public final class MainActivity extends Activity {
         LinearLayout hr = row();
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL);
-        left.addView(tv(uploadPercent >= 0 ? "Backing up…" : "All backed up", 12, MUTED, false));
+        left.addView(tv(uploadPercent >= 0 ? "Backing up…"
+                : scanning ? "Checking vault…" : "All backed up", 12, MUTED, false));
         left.addView(tv(String.format(Locale.US, "%,d", counts[0]), 30, TEXT, true));
         String when = store.countsWhen() > 0
                 ? "files · checked " + new SimpleDateFormat("d MMM, h:mm a", Locale.US)
@@ -632,7 +645,7 @@ public final class MainActivity extends Activity {
         Button refresh = ghostButton(scanning ? "Checking vault…" : "Refresh vault");
         add(refresh); fullWidth(refresh, 11);
         refresh.setEnabled(!scanning);
-        refresh.setOnClickListener(v -> refreshItems());
+        refresh.setOnClickListener(v -> refreshItems(true));
     }
 
     LinearLayout statCard(String glyph, int chipBg, int chipFg, String title, String sub, String goTo) {
@@ -665,13 +678,21 @@ public final class MainActivity extends Activity {
         return store.counts();
     }
 
-    void refreshItems() {
+    void refreshItems() { refreshItems(true); }
+
+    /** Channel refresh. Automatic ones (app open, batch finished) are
+     *  throttled; the manual Refresh vault button always runs. Local
+     *  counts are already correct, this only reconciles with Telegram. */
+    void refreshItems(boolean manual) {
         if (td == null || td.chatId == 0 || scanning) return;
+        long now = System.currentTimeMillis();
+        if (!manual && now - lastAutoRefreshAt < 60_000) return;
+        lastAutoRefreshAt = now;
         scanning = true;
-        if (screen.equals("home")) render();
+        scheduleLiveRender();
         td.scanHistory(1000, (list, error) -> {
             scanning = false;
-            if (error != null) { toast(error); render(); return; }
+            if (error != null) { toast(error); scheduleLiveRender(); return; }
             items = list;
             // Merge the hidden channel index (exact folders/hash/media
             // keys clean captions no longer carry), then fetch a newer
@@ -705,7 +726,108 @@ public final class MainActivity extends Activity {
         store.saveIndexKeys(idx);
         if (doneChanged) store.saveMediaDone(done);
         IndexStore.upsertAll(this, items);
+        renderPreservingScroll();
+    }
+
+    // ---------- live counts (v1.0.6) ----------
+    /** Load the persisted local index into items so Home/Gallery/Folders
+     *  show correct counts immediately on app start, before any channel
+     *  refresh returns. Merges by message id, then name+size. */
+    void loadLocalIndexItems() {
+        List<IndexStore.Entry> entries = IndexStore.load(this);
+        if (entries.isEmpty()) return;
+        java.util.Map<Long, Td.Item> byMsg = new java.util.HashMap<>();
+        java.util.Set<String> keys = new java.util.HashSet<>();
+        for (Td.Item it : items) {
+            if (it.messageId != 0) byMsg.put(it.messageId, it);
+            keys.add(Meta.dedupeKey(it.name, it.size));
+        }
+        for (IndexStore.Entry e : entries) {
+            if (e.messageId != 0 && byMsg.containsKey(e.messageId)) continue;
+            if (keys.contains(Meta.dedupeKey(e.name, e.size))) continue;
+            Td.Item it = new Td.Item();
+            it.messageId = e.messageId;
+            it.name = e.name;
+            it.folder = e.folder == null || e.folder.isEmpty() ? "All files" : e.folder;
+            it.size = e.size;
+            it.date = (int) e.uploadDate;
+            it.kind = e.kind == null || e.kind.isEmpty()
+                    ? Meta.kindForName(e.name) : e.kind;
+            it.mime = e.mime == null ? "" : e.mime;
+            it.fileId = e.fileId;
+            it.hash = e.hash == null ? "" : e.hash;
+            it.sourceId = e.sourceId;
+            it.mediaKey = e.mediaKey == null ? "" : e.mediaKey;
+            items.add(it);
+            if (it.messageId != 0) byMsg.put(it.messageId, it);
+            keys.add(Meta.dedupeKey(it.name, it.size));
+        }
+        java.util.Collections.sort(items,
+                (a, b) -> Integer.compare(b.date, a.date));
+        int[] c = currentCounts();
+        if (c[0] > 0) store.saveCounts(c[0], c[1], c[2],
+                store.countsWhen() > 0 ? store.countsWhen()
+                        : System.currentTimeMillis());
+    }
+
+    /** One upload settled: fold it into the local list/counts at once so
+     *  every visible number moves without Refresh or Telegram calls. */
+    void handleJobSettled(boolean success, Uploader.Job job, long size,
+                          long messageId, int fileId) {
+        if (success && job != null) {
+            Td.Item found = null;
+            for (Td.Item it : items) {
+                if ((messageId != 0 && it.messageId == messageId)
+                        || Meta.dedupeKey(it.name, it.size)
+                                .equals(Meta.dedupeKey(job.name, size))) {
+                    found = it; break;
+                }
+            }
+            if (found == null) {
+                found = new Td.Item();
+                items.add(0, found);
+            }
+            found.messageId = messageId;
+            found.name = job.name;
+            found.folder = job.folder == null || job.folder.isEmpty()
+                    ? "All files" : job.folder;
+            found.size = size;
+            found.date = (int) (System.currentTimeMillis() / 1000);
+            found.kind = Meta.kindForName(job.name);
+            if (fileId != 0) found.fileId = fileId;
+            found.hash = job.hash == null ? found.hash : job.hash;
+            found.sourceId = job.sourceId;
+            found.mediaKey = job.mediaKey == null ? "" : job.mediaKey;
+            int[] c = currentCounts();
+            store.saveCounts(c[0], c[1], c[2], System.currentTimeMillis());
+        }
+        scheduleLiveRender();
+    }
+
+    boolean isCountScreen() {
+        return screen.equals("home") || screen.equals("gallery")
+                || screen.equals("folders") || screen.equals("foldergrid")
+                || screen.equals("choosefolders")
+                || screen.equals("needsattention") || screen.equals("settings");
+    }
+
+    /** Coalesced (max ~3/sec) re-render of count screens only. Preview and
+     *  fullscreen are never interrupted; their numbers are already updated
+     *  in items for when the user comes back. */
+    void scheduleLiveRender() {
+        if (!isCountScreen() || liveRenderPending) return;
+        liveRenderPending = true;
+        liveHandler.postDelayed(() -> {
+            liveRenderPending = false;
+            if (isCountScreen()) renderPreservingScroll();
+        }, 350);
+    }
+
+    void renderPreservingScroll() {
+        final int y = scrollView == null ? 0 : scrollView.getScrollY();
         render();
+        if (scrollView != null && y > 0)
+            scrollView.post(() -> scrollView.scrollTo(0, y));
     }
 
     List<VaultIndex.Record> readLocalIndex() {

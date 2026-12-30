@@ -407,6 +407,14 @@ public class MetaTest {
         check(!VaultIndex.shouldSync(t0, VaultIndex.MAX_SYNCS_PER_DAY,
                 t0 + 6 * 3600_000L), "index sync daily cap enforced");
 
+        // Live counts (v1.0.6): kind from name the moment an upload lands
+        check(Meta.kindForName("IMG_001.JPG").equals("photo"), "kind photo jpg");
+        check(Meta.kindForName("clip.mp4").equals("video"), "kind video mp4");
+        check(Meta.kindForName("AQMtS5fCgu9a.mp4").equals("video"),
+                "kind facebook video");
+        check(Meta.kindForName("doc.pdf").equals("file"), "kind file pdf");
+        check(Meta.kindForName(null).equals("file"), "kind null safe");
+
         System.out.println("ALL " + passed + " TESTS PASSED");
     }
 }

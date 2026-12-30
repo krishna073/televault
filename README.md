@@ -54,7 +54,7 @@ never deliver, reuse for every update.
 
 ## Tests
 
-- `test/MetaTest.java` — 167 JVM checks: clean + legacy caption parsing,
+- `test/MetaTest.java` — 172 JVM checks: clean + legacy caption parsing,
   hidden index JSON round-trip/merge/throttle, dedupe keys, 2 GB limit,
   human sizes,
   phone masking, friendly errors, daily-limit logic, Asia/Dhaka date
@@ -185,3 +185,17 @@ over Krishna's builds).
 - Back-compat: legacy `TELEVAULT/1` captions still parse; refresh merges
   the channel index (exact folders, media keys for dedupe/takeover);
   existing channel messages are not edited or deleted.
+
+## v1.0.6 (30 Dec 2026, versionCode 7)
+
+- Live counts: every settled upload (success, failure or skip) folds into
+  the local list immediately, so Home total, Photos/Videos/Folders/
+  Uploads cards, Today X/50, Gallery/Folders counts and the Needs
+  attention count move without pressing Refresh. Re-renders are coalesced
+  (~3/sec), keep the current screen and scroll position, never interrupt
+  Preview/fullscreen, and make no extra Telegram calls.
+- Cold start loads the persisted local index first, so correct counts
+  (e.g. 116 files) show from the first frame instead of a wrong "1 file";
+  a throttled background channel refresh on open then reconciles and
+  updates counts live ("Checking vault…" while it runs). Manual
+  "Refresh vault" still always runs.
