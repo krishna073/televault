@@ -65,9 +65,12 @@ public final class BackupJob extends JobService {
                     }
                 });
                 new Thread(() -> {
-                    int n = AutoBackup.queueNewMedia(BackupJob.this, store, uploader, 100);
-                    if (n == 0) finish(params);
-                    else runOnUi(() -> uploader.start());
+                    AutoBackup.ScanResult r =
+                            AutoBackup.queueNewMedia(BackupJob.this, store, uploader, 100);
+                    if (r.queued == 0) {
+                        if (!r.error.isEmpty()) notifyUser("TeleVault auto backup: " + r.message());
+                        finish(params);
+                    } else runOnUi(() -> uploader.start());
                 }).start();
             }
             @Override public void onChannelProblem(String m) { finish(params); }

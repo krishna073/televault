@@ -71,6 +71,7 @@ public final class MainActivity extends Activity {
     List<Td.Item> items = new ArrayList<>();
     boolean scanning = false;
     String galleryFolder = null; // null = all
+    String galleryKind = null; // null | photo | video
     final Map<Integer, List<ImageView>> thumbViews = new HashMap<>();
     final Map<Integer, Td.Item> downloading = new HashMap<>();
     final Map<Integer, String> thumbPaths = new HashMap<>();
@@ -86,7 +87,7 @@ public final class MainActivity extends Activity {
             String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (v != null && !v.isEmpty()) return v;
         } catch (Exception ignored) {}
-        return "1.0.2";
+        return "1.0.3";
     }
     long appVersionCode() {
         try {
@@ -270,7 +271,8 @@ public final class MainActivity extends Activity {
     void renderNav() {
         navBar.removeAllViews();
         boolean show = screen.equals("home") || screen.equals("gallery")
-                || screen.equals("folders") || screen.equals("settings");
+                || screen.equals("folders") || screen.equals("foldergrid")
+                || screen.equals("choosefolders") || screen.equals("settings");
         navBar.setVisibility(show ? View.VISIBLE : View.GONE);
         if (!show) return;
         String[][] tabs = {{"home", "Home"}, {"gallery", "Gallery"},
@@ -301,6 +303,8 @@ public final class MainActivity extends Activity {
             case "preview": renderPreview(); break;
             case "fullscreen": renderFullscreen(); break;
             case "folders": renderFolders(); break;
+            case "foldergrid": renderFolderGrid(); break;
+            case "choosefolders": renderChooseFolders(); break;
             case "settings": renderSettings(); break;
             case "home": renderHome(); break;
             default: renderConnecting(); break;
@@ -566,7 +570,7 @@ public final class MainActivity extends Activity {
         space(11);
         LinearLayout grid2 = row();
         grid2.addView(statCard("▣", 0xFF12352B, 0xFF55E0B0, "Folders",
-                store.folders().size() + " folders", "folders"),
+                allFolderNames().size() + " folders", "folders"),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         View gap2 = new View(this); gap2.setLayoutParams(new LinearLayout.LayoutParams(dp(11), 1));
         grid2.addView(gap2);
@@ -642,6 +646,18 @@ public final class MainActivity extends Activity {
     }
 
     // ---------- gallery ----------
+    /** Every folder the user can see: manual folders, exact phone folders
+     *  from the last scan, and folders present on vault items. */
+    List<String> allFolderNames() {
+        java.util.LinkedHashSet<String> set = new java.util.LinkedHashSet<>();
+        set.addAll(store.folders());
+        set.addAll(store.knownPhoneFolders());
+        for (Td.Item it : items) if (it.folder != null && !it.folder.isEmpty()) set.add(it.folder);
+        List<String> out = new ArrayList<>(set);
+        java.util.Collections.sort(out, String.CASE_INSENSITIVE_ORDER);
+        return out;
+    }
+
     void renderGallery() {
         header(); space(16);
         add(tv("Gallery", 24, TEXT, true)); space(6);
@@ -651,9 +667,14 @@ public final class MainActivity extends Activity {
         LinearLayout chips = row();
         List<String> chipNames = new ArrayList<>();
         chipNames.add("All");
-        chipNames.addAll(store.folders());
+        chipNames.add("Photos");
+        chipNames.add("Videos");
+        chipNames.addAll(allFolderNames());
         for (String name : chipNames) {
-            boolean selected = name.equals("All") ? galleryFolder == null : name.equals(galleryFolder);
+            boolean selected = name.equals("All") ? galleryFolder == null && galleryKind == null
+                    : name.equals("Photos") ? "photo".equals(galleryKind)
+                    : name.equals("Videos") ? "video".equals(galleryKind)
+                    : name.equals(galleryFolder);
             TextView chip = tv(name, 12, selected ? Color.WHITE : MUTED, selected);
             chip.setPadding(dp(12), dp(7), dp(12), dp(7));
             chip.setBackground(selected ? blueGradient(99) : cardBg(CARD, BORDER, 99));
@@ -662,7 +683,10 @@ public final class MainActivity extends Activity {
             lp.rightMargin = dp(8);
             chip.setLayoutParams(lp);
             chip.setOnClickListener(v -> {
-                galleryFolder = name.equals("All") ? null : name;
+                if (name.equals("All")) { galleryFolder = null; galleryKind = null; }
+                else if (name.equals("Photos")) { galleryKind = "photo"; galleryFolder = null; }
+                else if (name.equals("Videos")) { galleryKind = "video"; galleryFolder = null; }
+                else { galleryFolder = name; galleryKind = null; }
                 render();
             });
             chips.addView(chip);
@@ -677,6 +701,7 @@ public final class MainActivity extends Activity {
         int shown = 0;
         for (Td.Item it : items) {
             if (galleryFolder != null && !galleryFolder.equals(it.folder)) continue;
+            if (galleryKind != null && !galleryKind.equals(it.kind)) continue;
             shown++;
             add(itemRow(it));
             space(10);
@@ -838,9 +863,11 @@ public final class MainActivity extends Activity {
                 dir.mkdirs();
                 File dest = new File(dir, new File(it.name).getName());
                 copyFile(src, dest);
-                saveToDownloads(it, dest);
+                String restoredTo = restoreToPhoneFolder(it, dest);
                 runOnUiThread(() -> {
-                    toast("Saved to Downloads/TeleVault");
+                    toast(restoredTo != null
+                            ? "Saved to " + restoredTo
+                            : "Saved in the app cache. Could not restore to the phone folder.");
                     openFile(dest, it.mime);
                 });
             } catch (Exception e) {
@@ -849,30 +876,75 @@ public final class MainActivity extends Activity {
         }).start();
     }
 
-    void saveToDownloads(Td.Item it, File src) {
+    /** Restore into the exact phone folder the file came from (photos/videos
+     *  via MediaStore, other files under Downloads/<same path>). Never
+     *  overwrites: a taken name becomes "name (1).ext". Returns the path
+     *  shown to the user, or null if the restore failed. */
+    String restoreToPhoneFolder(Td.Item it, File src) {
+        String folder = Meta.restoreRelativePath(it.folder, it.kind);
+        String baseName = new File(it.name).getName();
+        String mime = it.mime == null || it.mime.isEmpty() ? "application/octet-stream" : it.mime;
         try {
             if (Build.VERSION.SDK_INT >= 29) {
-                ContentValues v = new ContentValues();
-                v.put(MediaStore.Downloads.DISPLAY_NAME, new File(it.name).getName());
-                v.put(MediaStore.Downloads.MIME_TYPE,
-                        it.mime == null || it.mime.isEmpty() ? "application/octet-stream" : it.mime);
-                v.put(MediaStore.Downloads.RELATIVE_PATH,
-                        Environment.DIRECTORY_DOWNLOADS + "/TeleVault");
-                Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
-                if (uri != null) {
+                Uri collection = it.kind.equals("photo")
+                        ? MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                        : it.kind.equals("video")
+                        ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                        : MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                for (int n = 0; n < 100; n++) {
+                    String name = Meta.uniqueName(baseName, n);
+                    if (mediaStoreNameTaken(collection, folder, name)) continue;
+                    ContentValues v = new ContentValues();
+                    v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                    v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                    v.put(MediaStore.MediaColumns.RELATIVE_PATH, folder);
+                    v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                    Uri uri = getContentResolver().insert(collection, v);
+                    if (uri == null) continue;
                     try (OutputStream out = getContentResolver().openOutputStream(uri);
                          InputStream in = new FileInputStream(src)) {
-                        byte[] buf = new byte[128 * 1024]; int n;
-                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                        if (out == null) throw new java.io.IOException("no output stream");
+                        byte[] buf = new byte[128 * 1024]; int r;
+                        while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
                     }
+                    ContentValues done = new ContentValues();
+                    done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                    getContentResolver().update(uri, done, null, null);
+                    return folder + "/" + name;
                 }
-            } else {
-                File dir = new File(Environment.getExternalStoragePublicDirectory(
-                        Environment.DIRECTORY_DOWNLOADS), "TeleVault");
-                dir.mkdirs();
-                copyFile(src, new File(dir, new File(it.name).getName()));
+                return null;
             }
+            File dir = new File(Environment.getExternalStorageDirectory(), folder);
+            dir.mkdirs();
+            for (int n = 0; n < 100; n++) {
+                File dest = new File(dir, Meta.uniqueName(baseName, n));
+                if (dest.exists()) continue;
+                copyFile(src, dest);
+                return folder + "/" + dest.getName();
+            }
+            return null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    boolean mediaStoreNameTaken(Uri collection, String folder, String name) {
+        try (Cursor c = getContentResolver().query(collection,
+                new String[]{MediaStore.MediaColumns._ID},
+                MediaStore.MediaColumns.RELATIVE_PATH + "=? AND "
+                        + MediaStore.MediaColumns.DISPLAY_NAME + "=?",
+                new String[]{folder.endsWith("/") ? folder : folder + "/", name}, null)) {
+            if (c != null && c.moveToFirst()) return true;
         } catch (Exception ignored) {}
+        try (Cursor c = getContentResolver().query(collection,
+                new String[]{MediaStore.MediaColumns._ID},
+                MediaStore.MediaColumns.RELATIVE_PATH + "=? AND "
+                        + MediaStore.MediaColumns.DISPLAY_NAME + "=?",
+                new String[]{folder, name}, null)) {
+            return c != null && c.moveToFirst();
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     void openFile(File f, String mime) {
@@ -883,7 +955,7 @@ public final class MainActivity extends Activity {
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(i);
         } catch (Exception e) {
-            toast("Saved. No app found to open it — find it in Downloads/TeleVault.");
+            toast("Saved. No app found to open it.");
         }
     }
 
@@ -906,6 +978,9 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed() {
         if (screen.equals("fullscreen")) { screen = "preview"; render(); }
         else if (screen.equals("preview")) { screen = "gallery"; render(); }
+        else if (screen.equals("foldergrid") || screen.equals("choosefolders")) {
+            screen = "folders"; render();
+        }
         else super.onBackPressed();
     }
 
@@ -1262,27 +1337,50 @@ public final class MainActivity extends Activity {
     void renderFolders() {
         header(); space(16);
         add(tv("Folders", 24, TEXT, true)); space(6);
-        add(tv("New uploads go to the selected folder. Tap a folder to select it.", 12, MUTED, false));
+        add(tv("Phone folders keep their exact names, like TeraBox. "
+                + "Tap a folder to see its files.", 12, MUTED, false));
         space(14);
         Map<String, Integer> counts = new HashMap<>();
-        for (Td.Item it : items) counts.put(it.folder, counts.containsKey(it.folder) ? counts.get(it.folder) + 1 : 1);
-        for (String folder : store.folders()) {
+        Map<String, Long> sizes = new HashMap<>();
+        for (Td.Item it : items) {
+            counts.put(it.folder, counts.containsKey(it.folder) ? counts.get(it.folder) + 1 : 1);
+            sizes.put(it.folder, (sizes.containsKey(it.folder) ? sizes.get(it.folder) : 0L)
+                    + Math.max(0, it.size));
+        }
+        for (String folder : allFolderNames()) {
+            final String f = folder;
             LinearLayout r = row();
-            boolean selected = folder.equals(store.selectedFolder());
-            r.setBackground(cardBg(selected ? 0xFF12283D : CARD, selected ? BLUE : BORDER, 18));
-            r.setPadding(dp(16), dp(15), dp(16), dp(15));
+            r.setBackground(cardBg(0xFF10151F, BORDER, 20));
+            r.setPadding(dp(16), dp(14), dp(16), dp(14));
+            TextView icon = tv("\u25a3", 17, 0xFF55E0B0, true);
+            icon.setGravity(Gravity.CENTER);
+            icon.setBackground(cardBg(0xFF12352B, 0, 13));
+            icon.setLayoutParams(new LinearLayout.LayoutParams(dp(42), dp(42)));
+            r.addView(icon);
             LinearLayout texts = new LinearLayout(this);
             texts.setOrientation(LinearLayout.VERTICAL);
-            texts.addView(tv(folder, 15, TEXT, true));
+            texts.setPadding(dp(12), 0, 0, 0);
+            TextView fname = tv(folder, 15, TEXT, true);
+            fname.setSingleLine(true);
+            fname.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            texts.addView(fname);
             int n = counts.containsKey(folder) ? counts.get(folder) : 0;
-            texts.addView(tv(n + " files" + (selected ? " · uploads go here" : ""), 12, MUTED, false));
+            long bytes = sizes.containsKey(folder) ? sizes.get(folder) : 0L;
+            texts.addView(tv(n + " files" + (bytes > 0 ? " \u00b7 " + Meta.humanSize(bytes) : "")
+                    + (store.folderAutoEnabled(folder) ? "" : " \u00b7 auto backup off"),
+                    12, MUTED, false));
             r.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            r.addView(tv(selected ? "●" : "○", 16, selected ? SKY : MUTED, true));
-            r.setOnClickListener(v -> { store.setSelectedFolder(folder); render(); });
+            r.addView(tv("\u203a", 20, MUTED, true));
+            r.setOnClickListener(v -> {
+                galleryFolder = f; galleryKind = null; screen = "foldergrid"; render();
+            });
             add(r); fullWidth(r, 0); space(10);
         }
-        Button create = primaryButton("+ Create folder");
-        add(create); fullWidth(create, 6);
+        Button choose = primaryButton("Choose folders for auto backup");
+        add(choose); fullWidth(choose, 6);
+        choose.setOnClickListener(v -> { screen = "choosefolders"; render(); });
+        Button create = ghostButton("+ Create folder");
+        add(create); fullWidth(create, 11);
         create.setOnClickListener(v -> {
             EditText input = field("Folder name", InputType.TYPE_CLASS_TEXT);
             new AlertDialog.Builder(this)
@@ -1298,9 +1396,123 @@ public final class MainActivity extends Activity {
                     .setNegativeButton("Cancel", null)
                     .show();
         });
-        Button upload = ghostButton("Upload files to “" + store.selectedFolder() + "”");
+        Button upload = ghostButton("Upload files to \u201c" + store.selectedFolder() + "\u201d");
         add(upload); fullWidth(upload, 11);
         upload.setOnClickListener(v -> pickFiles());
+    }
+
+    /** Inside one folder: 3-column thumbnail grid, dark premium. */
+    void renderFolderGrid() {
+        header(); space(14);
+        TextView back = tv("\u2039  Folders", 14, SKY, true);
+        back.setOnClickListener(v -> { screen = "folders"; render(); });
+        add(back); space(10);
+        String folder = galleryFolder == null ? "All files" : galleryFolder;
+        TextView title = tv(folder, 22, TEXT, true);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        add(title); space(6);
+        List<Td.Item> inFolder = new ArrayList<>();
+        long bytes = 0;
+        for (Td.Item it : items) if (folder.equals(it.folder)) {
+            inFolder.add(it); bytes += Math.max(0, it.size);
+        }
+        add(tv(inFolder.size() + " files"
+                + (bytes > 0 ? " \u00b7 " + Meta.humanSize(bytes) : "")
+                + " \u00b7 tap a file to preview it", 12, MUTED, false));
+        space(14);
+        if (inFolder.isEmpty()) {
+            LinearLayout c = card();
+            c.addView(tv("No files in this folder yet. Turn on auto backup and "
+                    + "new files from this phone folder will appear here.", 14, MUTED, false));
+            add(c); fullWidth(c, 0);
+            return;
+        }
+        int cell = (getResources().getDisplayMetrics().widthPixels - dp(36) - dp(16)) / 3;
+        for (int i = 0; i < inFolder.size(); i += 3) {
+            LinearLayout gridRow = row();
+            for (int j = i; j < Math.min(i + 3, inFolder.size()); j++) {
+                final Td.Item it = inFolder.get(j);
+                FrameLayout cellBox = new FrameLayout(this);
+                cellBox.setBackground(cardBg(0xFF10151F, BORDER, 16));
+                ImageView thumb = new ImageView(this);
+                thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                thumb.setBackground(cardBg(0xFF173A52, 0, 16));
+                cellBox.addView(thumb, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                if (it.thumbFileId != 0 && it.thumbFileId != it.fileId)
+                    requestThumb(it.thumbFileId, thumb);
+                if (it.kind.equals("video")) {
+                    TextView badge = tv("\u25b6 " + durationText(it.duration), 10, Color.WHITE, true);
+                    badge.setPadding(dp(7), dp(3), dp(7), dp(3));
+                    badge.setBackground(cardBg(0xB3000000, 0, 99));
+                    FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    blp.gravity = Gravity.BOTTOM | Gravity.END;
+                    blp.setMargins(0, 0, dp(6), dp(6));
+                    cellBox.addView(badge, blp);
+                } else if (it.kind.equals("file")) {
+                    TextView badge = tv("FILE", 10, Color.WHITE, true);
+                    badge.setPadding(dp(7), dp(3), dp(7), dp(3));
+                    badge.setBackground(cardBg(0xB3000000, 0, 99));
+                    FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    blp.gravity = Gravity.BOTTOM | Gravity.END;
+                    blp.setMargins(0, 0, dp(6), dp(6));
+                    cellBox.addView(badge, blp);
+                }
+                cellBox.setOnClickListener(v -> openPreview(it));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(cell, cell);
+                if (j % 3 != 2) lp.rightMargin = dp(8);
+                gridRow.addView(cellBox, lp);
+            }
+            add(gridRow); fullWidth(gridRow, 0); space(8);
+        }
+    }
+
+
+    /** Choose folders: per-folder auto-backup ON/OFF, blue ON pills. */
+    void renderChooseFolders() {
+        header(); space(14);
+        TextView back = tv("\u2039  Folders", 14, SKY, true);
+        back.setOnClickListener(v -> { screen = "folders"; render(); });
+        add(back); space(10);
+        add(tv("Choose folders", 24, TEXT, true)); space(6);
+        add(tv("Auto backup is on for every folder unless you turn it off here. "
+                + "Folders keep their exact phone names.", 12, MUTED, false));
+        space(14);
+        Map<String, Integer> counts = new HashMap<>();
+        for (Td.Item it : items) counts.put(it.folder, counts.containsKey(it.folder) ? counts.get(it.folder) + 1 : 1);
+        for (String folder : allFolderNames()) {
+            final String f = folder;
+            boolean on = store.folderAutoEnabled(folder);
+            LinearLayout r = row();
+            r.setBackground(cardBg(0xFF10151F, BORDER, 20));
+            r.setPadding(dp(16), dp(13), dp(16), dp(13));
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            TextView fname = tv(folder, 15, TEXT, true);
+            fname.setSingleLine(true);
+            fname.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            texts.addView(fname);
+            int n = counts.containsKey(folder) ? counts.get(folder) : 0;
+            texts.addView(tv(n + " files backed up", 12, MUTED, false));
+            r.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView pill = tv(on ? "ON" : "OFF", 12, on ? Color.WHITE : MUTED, true);
+            pill.setGravity(Gravity.CENTER);
+            pill.setPadding(dp(14), dp(7), dp(14), dp(7));
+            pill.setBackground(on ? blueGradient(99) : cardBg(CARD, BORDER, 99));
+            pill.setOnClickListener(v -> {
+                store.setFolderAutoEnabled(f, !store.folderAutoEnabled(f));
+                toast((store.folderAutoEnabled(f) ? "Auto backup on for " : "Auto backup off for ") + f);
+                render();
+            });
+            r.addView(pill);
+            add(r); fullWidth(r, 0); space(10);
+        }
+        Button now = primaryButton("Back up new files now");
+        add(now); fullWidth(now, 6);
+        now.setOnClickListener(v -> backupNow());
     }
 
     // ---------- settings ----------
@@ -1370,15 +1582,24 @@ public final class MainActivity extends Activity {
 
         add(tv("AUTO BACKUP", 11, MUTED, true)); space(8);
         LinearLayout c2 = card();
-        c2.addView(toggleRow("Auto backup camera photos & videos", store.autoBackup(),
+        c2.addView(toggleRow("Auto backup all phone folders", store.autoBackup(),
                 v -> setAutoBackup(v)));
         c2.addView(toggleRow("Wi-Fi only (never use mobile data)", store.wifiOnly(), v -> {
             store.setWifiOnly(v);
             BackupJob.schedule(this, store);
         }));
-        Button now = ghostButton("Back up new camera files now");
+        Button now = ghostButton("Back up new files now");
         c2.addView(now); fullWidth(now, 12);
         now.setOnClickListener(v -> backupNow());
+        Button chooseFolders = ghostButton("Choose folders");
+        c2.addView(chooseFolders); fullWidth(chooseFolders, 11);
+        chooseFolders.setOnClickListener(v -> { screen = "choosefolders"; render(); });
+        String lastScan = store.lastScanText();
+        if (!lastScan.isEmpty()) {
+            TextView scanInfo = tv(lastScan, 12, MUTED, false);
+            scanInfo.setPadding(0, dp(10), 0, 0);
+            c2.addView(scanInfo);
+        }
         add(c2); fullWidth(c2, 0); space(14);
 
         add(tv("STORAGE", 11, MUTED, true)); space(8);
@@ -1463,12 +1684,13 @@ public final class MainActivity extends Activity {
             return;
         }
         requestMediaPermissions();
-        toast("Checking camera files…");
+        toast("Checking all folders…");
         new Thread(() -> {
-            int n = AutoBackup.queueNewMedia(this, store, uploader, 100);
+            AutoBackup.ScanResult r = AutoBackup.queueNewMedia(this, store, uploader, 100);
             runOnUiThread(() -> {
-                if (n == 0) toast("No new camera files to back up.");
-                else { screen = "home"; render(); uploader.start(); }
+                toast(r.message());
+                if (r.queued > 0) { screen = "home"; render(); uploader.start(); }
+                else render(); // refresh the last-scan line in Settings
             });
         }).start();
     }

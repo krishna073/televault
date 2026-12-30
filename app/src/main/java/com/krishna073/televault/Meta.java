@@ -124,6 +124,97 @@ public final class Meta {
         return limitOn && limit > 0 && countToday >= limit;
     }
 
+    /** How many auto-backup files may be copied/queued in one scan: never more
+     *  than the caller's cap, and never more than today's remaining allowance. */
+    public static int queueCap(boolean limitOn, int countToday, int limit, int maxItems) {
+        int cap = Math.max(0, maxItems);
+        if (limitOn && limit > 0) cap = Math.min(cap, Math.max(0, limit - countToday));
+        return cap;
+    }
+
+    /** Camera files live in DCIM (Pixel: DCIM/Camera/); bucket name is the
+     *  fallback for older Android versions without RELATIVE_PATH. */
+    public static boolean isCameraFile(String relativePath, String bucketName) {
+        if (relativePath != null) {
+            String rp = relativePath.trim().toLowerCase(Locale.US).replace('\\', '/');
+            if (rp.equals("dcim") || rp.startsWith("dcim/")) return true;
+        }
+        return bucketName != null && bucketName.trim().equalsIgnoreCase("Camera");
+    }
+
+    /** Exact phone folder, TeraBox-style: "DCIM/Camera", "Pictures/Screenshots",
+     *  "WhatsApp/Media/WhatsApp Images". Case is preserved; only slashes are
+     *  normalised and "." / ".." segments dropped so restore can never escape. */
+    public static String normalizeFolderPath(String relativePath, String bucketName) {
+        String raw = relativePath == null ? "" : relativePath.trim().replace('\\', '/');
+        StringBuilder sb = new StringBuilder();
+        for (String seg : raw.split("/")) {
+            String t = seg.trim();
+            if (t.isEmpty() || t.equals(".") || t.equals("..")) continue;
+            if (sb.length() > 0) sb.append('/');
+            sb.append(t);
+        }
+        if (sb.length() > 0) return sb.toString();
+        if (bucketName != null && !bucketName.trim().isEmpty()) return bucketName.trim();
+        return "Phone";
+    }
+
+    public static boolean folderAutoEnabled(java.util.Set<String> disabled, String folder) {
+        return disabled == null || !disabled.contains(folder);
+    }
+
+    /** Where a download restores to. Photos/videos go back to the exact phone
+     *  folder; legacy "Camera" maps to DCIM/Camera; other files go under
+     *  Downloads/<same path>. */
+    public static String restoreRelativePath(String folder, String kind) {
+        String f = normalizeFolderPath(folder, null);
+        boolean media = "photo".equals(kind) || "video".equals(kind);
+        if (f.equals("Camera")) return media ? "DCIM/Camera" : "Download/Camera";
+        if (f.equals("All files") || f.equals("Phone"))
+            return "photo".equals(kind) ? "Pictures/TeleVault"
+                    : "video".equals(kind) ? "Movies/TeleVault" : "Download/TeleVault";
+        if (media) return f;
+        return f.startsWith("Download/") || f.equals("Download") ? f : "Download/" + f;
+    }
+
+    /** "IMG.jpg" -> "IMG (1).jpg" so restore never overwrites silently. */
+    public static String uniqueName(String name, int n) {
+        if (n <= 0) return name;
+        int dot = name == null ? -1 : name.lastIndexOf('.');
+        if (dot <= 0) return name + " (" + n + ")";
+        return name.substring(0, dot) + " (" + n + ")" + name.substring(dot);
+    }
+
+    /** Honest English result of one auto-backup scan. No silent failure:
+     *  an error or a permission problem is named, with the counts seen. */
+    public static String scanMessage(int found, int newFiles, int queued,
+                                     String error, boolean partialPermission,
+                                     boolean dailyLimitReached) {
+        return scanMessage(found, 0, newFiles, queued, error,
+                partialPermission, dailyLimitReached);
+    }
+
+    public static String scanMessage(int found, int folders, int newFiles, int queued,
+                                     String error, boolean partialPermission,
+                                     boolean dailyLimitReached) {
+        if (error != null && !error.isEmpty())
+            return "Camera scan failed: " + error;
+        if (found == 0) {
+            if (partialPermission)
+                return "Found 0 files. Photos permission is limited — "
+                        + "set TeleVault to Allow all in phone Settings.";
+            return "Found 0 files — check Photos permission (Allow all).";
+        }
+        String base = "Found " + found + " file" + (found == 1 ? "" : "s")
+                + (folders > 0 ? " in " + folders + " folder" + (folders == 1 ? "" : "s") : "")
+                + ", " + newFiles + " new";
+        if (queued > 0) return base + " — uploading " + queued + ".";
+        if (newFiles > 0 && dailyLimitReached)
+            return base + " — daily limit reached, resumes tomorrow.";
+        if (newFiles > 0) return base + " — none queued, see Settings for the last scan.";
+        return base + " — everything is already backed up.";
+    }
+
     /** Seconds from a FLOOD_WAIT_n error, or -1 if not a flood wait. */
     public static int floodWaitSeconds(String raw) {
         if (raw == null) return -1;

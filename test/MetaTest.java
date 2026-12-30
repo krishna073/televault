@@ -130,6 +130,72 @@ public class MetaTest {
         check(cleared > 0 && PreviewCache.size(cacheDir) == 0, "clear empties preview cache");
         check(original.exists() && index.exists(), "clear never touches originals or index");
 
+        // auto-backup scan fix (v1.0.3): queue cap = remaining daily allowance
+        check(Meta.queueCap(true, 2, 50, 100) == 48, "queue cap is remaining daily allowance");
+        check(Meta.queueCap(true, 50, 50, 100) == 0, "queue cap zero at daily limit");
+        check(Meta.queueCap(true, 60, 50, 100) == 0, "queue cap never negative");
+        check(Meta.queueCap(false, 500, 50, 100) == 100, "limit off uses caller cap");
+        check(Meta.queueCap(true, 0, 50, 10) == 10, "caller cap wins when smaller");
+
+        // camera-file detection: Pixel DCIM/Camera, bucket fallback, screenshots excluded
+        check(Meta.isCameraFile("DCIM/Camera/", "Camera"), "Pixel DCIM/Camera is camera");
+        check(Meta.isCameraFile("dcim/camera/", null), "dcim path case-insensitive");
+        check(Meta.isCameraFile("DCIM", null), "bare DCIM is camera");
+        check(!Meta.isCameraFile("Pictures/Screenshots/", "Screenshots"), "screenshots are not camera");
+        check(!Meta.isCameraFile("Download/", "Download"), "downloads are not camera");
+        check(Meta.isCameraFile(null, "Camera"), "bucket Camera fallback");
+        check(!Meta.isCameraFile(null, null), "unknown location is not camera");
+
+        // honest scan messages (no silent failure)
+        check(Meta.scanMessage(1240, 18, 3, 3, "", false, false)
+                .equals("Found 1240 files in 18 folders, 3 new — uploading 3."),
+                "scan message files in folders");
+        check(Meta.scanMessage(0, 0, 0, "", false, false).contains("Allow all"),
+                "scan message zero found names permission");
+        check(Meta.scanMessage(0, 0, 0, "", true, false).contains("limited"),
+                "scan message partial permission named");
+        check(Meta.scanMessage(10, 0, 0, "", false, false).contains("already backed up"),
+                "scan message all done");
+        check(Meta.scanMessage(10, 5, 0, "", false, true).contains("daily limit"),
+                "scan message daily limit");
+        check(Meta.scanMessage(0, 0, 0, "IllegalArgumentException: Invalid token LIMIT", false, false)
+                .contains("Invalid token LIMIT"), "scan message surfaces real error");
+
+        // exact phone folders (TeraBox-style)
+        check(Meta.normalizeFolderPath("DCIM/Camera/", "Camera").equals("DCIM/Camera"),
+                "folder path exact DCIM/Camera");
+        check(Meta.normalizeFolderPath("Pictures/Screenshots/", null).equals("Pictures/Screenshots"),
+                "folder path exact Screenshots");
+        check(Meta.normalizeFolderPath("WhatsApp/Media/WhatsApp Images/", null)
+                .equals("WhatsApp/Media/WhatsApp Images"), "folder path WhatsApp exact");
+        check(Meta.normalizeFolderPath("/DCIM//Camera/", null).equals("DCIM/Camera"),
+                "folder path slashes normalised, case kept");
+        check(Meta.normalizeFolderPath("../../etc/", null).equals("etc"),
+                "folder path cannot escape with ..");
+        check(Meta.normalizeFolderPath("", "Camera").equals("Camera"), "folder bucket fallback");
+        check(Meta.normalizeFolderPath(null, null).equals("Phone"), "folder empty fallback");
+
+        java.util.Set<String> disabled = new java.util.HashSet<>();
+        check(Meta.folderAutoEnabled(disabled, "DCIM/Camera"), "folder auto on by default");
+        disabled.add("Pictures/Screenshots");
+        check(!Meta.folderAutoEnabled(disabled, "Pictures/Screenshots"), "folder toggle off filters");
+        check(Meta.folderAutoEnabled(disabled, "DCIM/Camera"), "other folders stay on");
+
+        check(Meta.restoreRelativePath("DCIM/Camera", "photo").equals("DCIM/Camera"),
+                "restore photo to exact folder");
+        check(Meta.restoreRelativePath("Pictures/Screenshots", "photo")
+                .equals("Pictures/Screenshots"), "restore screenshot to exact folder");
+        check(Meta.restoreRelativePath("Camera", "photo").equals("DCIM/Camera"),
+                "legacy Camera restores to DCIM/Camera");
+        check(Meta.restoreRelativePath("Documents/Tax", "file").equals("Download/Documents/Tax"),
+                "other files restore under Downloads/same path");
+        check(Meta.restoreRelativePath("Download/Receipts", "file").equals("Download/Receipts"),
+                "download folder not doubled");
+        check(Meta.uniqueName("IMG.jpg", 0).equals("IMG.jpg"), "unique name first");
+        check(Meta.uniqueName("IMG.jpg", 1).equals("IMG (1).jpg"), "unique name never overwrites");
+        check(Meta.uniqueName("archive.tar.gz", 2).equals("archive.tar (2).gz"),
+                "unique name keeps extension");
+
         System.out.println("ALL " + passed + " TESTS PASSED");
     }
 }

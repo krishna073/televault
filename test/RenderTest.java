@@ -22,7 +22,7 @@ import static org.junit.Assert.assertEquals;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, qualifiers = "w412dp-h915dp",
-        manifest = "/home/hatch/workspace/televault/.build/build3/AndroidManifest.xml",
+        manifest = "/home/hatch/workspace/televault/.build/build4/AndroidManifest.xml",
         resourceDir = "/home/hatch/workspace/televault/app/src/main/res")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class RenderTest {
@@ -76,10 +76,11 @@ public class RenderTest {
         a.store.saveCounts(12480, 9200, 840, System.currentTimeMillis());
         List<Td.Item> items = new ArrayList<>();
         String[][] seed = {
-                {"IMG_20261230_001.jpg", "photo", "Camera", "4200000"},
-                {"family-trip.mp4", "video", "Family", "184000000"},
-                {"passport-scan.pdf", "file", "Documents", "840000"},
-                {"IMG_20261229_114.jpg", "photo", "Camera", "3100000"},
+                {"IMG_20261230_001.jpg", "photo", "DCIM/Camera", "4200000"},
+                {"family-trip.mp4", "video", "DCIM/Camera", "184000000"},
+                {"passport-scan.pdf", "file", "Download", "840000"},
+                {"IMG_20261229_114.jpg", "photo", "Pictures/Screenshots", "3100000"},
+                {"IMG-20261228-WA0001.jpg", "photo", "WhatsApp/Media/WhatsApp Images", "900000"},
         };
         for (int i = 0; i < seed.length; i++) {
             Td.Item it = new Td.Item();
@@ -121,6 +122,23 @@ public class RenderTest {
         a.screen = "gallery";
         a.render();
         shot(a, "test-render-gallery.png");
+
+        a.store.setLastAutoScan(System.currentTimeMillis() / 1000);
+        a.store.saveLastScan(1240, 18, 3, 3, "");
+        a.store.saveKnownPhoneFolders(java.util.Arrays.asList(
+                "DCIM/Camera", "Pictures/Screenshots", "WhatsApp/Media/WhatsApp Images", "Download"));
+        a.screen = "folders";
+        a.render();
+        shot(a, "test-render-folders.png");
+
+        a.galleryFolder = "DCIM/Camera";
+        a.screen = "foldergrid";
+        a.render();
+        shot(a, "test-render-foldergrid.png");
+
+        a.screen = "choosefolders";
+        a.render();
+        shot(a, "test-render-choosefolders.png");
 
         a.screen = "settings";
         a.render();

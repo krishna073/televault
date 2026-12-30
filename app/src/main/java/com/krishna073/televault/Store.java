@@ -114,6 +114,35 @@ public final class Store {
     public String selectedFolder() { return p.getString("selFolder", "All files"); }
     public void setSelectedFolder(String f) { p.edit().putString("selFolder", f).apply(); }
 
+    // ---- exact phone folders (TeraBox-style auto backup) ----
+    /** Phone folders seen by the last scan, exact relative paths. */
+    public List<String> knownPhoneFolders() {
+        String s = p.getString("phoneFolders", "");
+        List<String> out = new ArrayList<>();
+        if (s != null && !s.isEmpty())
+            for (String f : s.split("\n")) if (!f.isEmpty() && !out.contains(f)) out.add(f);
+        java.util.Collections.sort(out, String.CASE_INSENSITIVE_ORDER);
+        return out;
+    }
+    public void saveKnownPhoneFolders(java.util.Collection<String> folders) {
+        List<String> all = knownPhoneFolders();
+        for (String f : folders) if (f != null && !f.isEmpty() && !all.contains(f)) all.add(f);
+        StringBuilder sb = new StringBuilder();
+        for (String f : all) { if (sb.length() > 0) sb.append('\n'); sb.append(f); }
+        p.edit().putString("phoneFolders", sb.toString()).apply();
+    }
+    public Set<String> disabledFolders() {
+        return new HashSet<>(p.getStringSet("disabledFolders", new HashSet<>()));
+    }
+    public boolean folderAutoEnabled(String folder) {
+        return Meta.folderAutoEnabled(disabledFolders(), folder);
+    }
+    public void setFolderAutoEnabled(String folder, boolean on) {
+        Set<String> d = disabledFolders();
+        if (on) d.remove(folder); else d.add(folder);
+        p.edit().putStringSet("disabledFolders", d).apply();
+    }
+
     // ---- cached counts / dedupe / auto-backup state ----
     public void saveCounts(int total, int photos, int videos, long when) {
         p.edit().putInt("cTotal", total).putInt("cPhotos", photos)
@@ -131,6 +160,26 @@ public final class Store {
     public void saveMediaDone(Set<String> s) { p.edit().putStringSet("mediaDone", s).apply(); }
     public long lastAutoScan() { return p.getLong("lastAutoScan", 0); }
     public void setLastAutoScan(long v) { p.edit().putLong("lastAutoScan", v).apply(); }
+    public void saveLastScan(int found, int folders, int newFiles, int queued, String error) {
+        p.edit().putInt("scanFound", found).putInt("scanFolders", folders)
+                .putInt("scanNew", newFiles)
+                .putInt("scanQueued", queued)
+                .putString("scanError", error == null ? "" : error).apply();
+    }
+    /** English one-liner for Settings, or "" if no scan has run yet. */
+    public String lastScanText() {
+        long when = lastAutoScan();
+        if (when == 0) return "";
+        String time = new java.text.SimpleDateFormat("d MMM, h:mm a", java.util.Locale.US)
+                .format(new java.util.Date(when * 1000));
+        String err = p.getString("scanError", "");
+        if (err != null && !err.isEmpty())
+            return "Last scan " + time + ": failed — " + err;
+        return "Last scan " + time + ": found " + p.getInt("scanFound", 0)
+                + " files in " + p.getInt("scanFolders", 0) + " folders, "
+                + p.getInt("scanNew", 0) + " new, "
+                + p.getInt("scanQueued", 0) + " queued.";
+    }
 
     // ---- Keystore AES-GCM ----
     private SecretKey key() throws Exception {

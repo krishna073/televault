@@ -27,7 +27,7 @@ Target: Pixel 8 (arm64-v8a only in the APK).
 
 ## Build
 
-`./build-manual.sh 1.0.2 3` — manual javac + d8 + aapt2 (no Gradle).
+`./build-manual.sh 1.0.3 4` — manual javac + d8 + aapt2 (no Gradle).
 Signing key: `signing/televault.keystore` + `signing/pass.txt` — private,
 never deliver, reuse for every update.
 
@@ -50,12 +50,13 @@ never deliver, reuse for every update.
 
 ## Tests
 
-- `test/MetaTest.java` — 55 JVM checks: caption round-trip (folder/name/
+- `test/MetaTest.java` — 91 JVM checks: caption round-trip (folder/name/
   hash/source id, special chars), dedupe keys, 2 GB limit, human sizes,
   phone masking, friendly errors, daily-limit logic, Asia/Dhaka date
   rollover, flood-wait parsing. All pass.
 - `test/RenderTest.java` — Robolectric renders of setup/home/gallery/
-  settings saved as `test-render-*.png` (sample data only).
+  settings/folders/folder-grid/choose-folders saved as `test-render-*.png`
+  (sample data only).
 - APK: aapt2 badging (sdk 24 / target 34), apksigner v2+v3 verify,
   contents = manifest + icon + resources + classes.dex + arm64 libtdjni.so.
 - NOT tested (needs Krishna's credentials on his Pixel 8): real Telegram
@@ -85,7 +86,7 @@ never deliver, reuse for every update.
 `io.github.tdlib-android:core:0.1.7` from Maven Central, verify its
 SHA-256 is `806f46c3bb0a5dbb38282fd72ec1f89c72566f4f3363be2c6190e8814acb2a6b`,
 place it at `libs/core-0.1.7.aar`, then run
-`./build-manual.sh 1.0.2 3`. Signing keystore is private and not in git;
+`./build-manual.sh 1.0.3 4`. Signing keystore is private and not in git;
 a fresh clone must generate its own key (updates then will not install
 over Krishna's builds).
 
@@ -102,3 +103,23 @@ over Krishna's builds).
   never touches Downloads/TeleVault originals or the local index.
 - This release is the auto-update proof: installed v1.0.1 should prompt
   "New update available" on app open.
+
+## v1.0.3 (30 Dec 2026, versionCode 4)
+
+- Auto-backup scan fix: the old MediaStore query put `LIMIT 1000` inside the
+  sortOrder string, which Android 11+ rejects ("Invalid token LIMIT"), and
+  the exception was swallowed — every scan silently found nothing. The query
+  now uses structured Bundle arguments (API 30+), and every failure is
+  reported honestly ("Found X files in Y folders, Z new — uploading N",
+  permission problems named, Settings shows the last scan result).
+- Exact phone folders (TeraBox-style): auto backup covers ALL image/video
+  folders, stored under their exact relative paths (DCIM/Camera,
+  Pictures/Screenshots, WhatsApp/Media/WhatsApp Images, Download, ...).
+  Folders screen lists exact paths with counts + total size; inside a folder
+  is a 3-column thumbnail grid with video duration badges; Choose folders
+  has per-folder ON/OFF toggles (default ON). Gallery chips: All / Photos /
+  Videos / folders.
+- Restore returns photos/videos to the exact phone folder via MediaStore,
+  other files to Downloads/<same path>; never overwrites (unique name).
+- Queue/copy capped to today's remaining daily allowance and a 200 MB
+  copy-cache budget; stale auto-backup copies are cleared before a scan.
