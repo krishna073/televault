@@ -75,6 +75,8 @@ public final class MainActivity extends Activity {
     String passwordHint = "";
     List<Td.Item> items = new ArrayList<>();
     boolean scanning = false;
+    int pendingIndexFileId = 0;       // channel index download in flight
+    long pendingIndexMessageId = 0;
     boolean backupScanning = false; // one auto-backup scan at a time
     String galleryFolder = null; // null = all
     String galleryKind = null; // null | photo | video
@@ -362,6 +364,7 @@ public final class MainActivity extends Activity {
             }
             @Override public void onUpdate(TdApi.Update u) {
                 if (uploader != null) uploader.handleUpdate(u);
+                ChannelIndexSync.handleUpdate(td, store, u);
                 if (u instanceof TdApi.UpdateFile) onFileUpdate(((TdApi.UpdateFile) u).file);
             }
             @Override public void onError(String message) { toast(message); }
@@ -386,6 +389,10 @@ public final class MainActivity extends Activity {
                 uploadText = cancelled ? "Upload cancelled."
                         : ok + " file(s) backed up" + (failed > 0 ? ", " + failed + " failed." : ".");
                 toast(uploadText);
+                // Hidden index catches up after a batch (throttled, and
+                // never counted in the daily file limit).
+                if (ok > 0 && !cancelled)
+                    ChannelIndexSync.maybeSync(MainActivity.this, td, store, null);
                 refreshItems();
                 if (screen.equals("home") || screen.equals("gallery")) render();
             }
@@ -666,14 +673,108 @@ public final class MainActivity extends Activity {
             scanning = false;
             if (error != null) { toast(error); render(); return; }
             items = list;
-            int[] c = currentCounts();
-            store.saveCounts(c[0], c[1], c[2], System.currentTimeMillis());
-            Set<String> idx = new HashSet<>();
-            for (Td.Item it : items) idx.add(Meta.dedupeKey(it.name, it.size));
-            store.saveIndexKeys(idx);
-            IndexStore.upsertAll(this, items);
-            render();
+            // Merge the hidden channel index (exact folders/hash/media
+            // keys clean captions no longer carry), then fetch a newer
+            // index from the channel if there is one. This is what makes
+            // second-account takeover see everything exactly.
+            new Thread(() -> {
+                List<VaultIndex.Record> cached = readLocalIndex();
+                if (!cached.isEmpty()) mergeIndexRecords(cached);
+                runOnUiThread(() -> {
+                    applyItems();
+                    maybeFetchChannelIndex();
+                    // First index ever: publish one covering legacy files.
+                    if (td != null && td.indexMessageId == 0 && !items.isEmpty())
+                        ChannelIndexSync.maybeSync(this, td, store, null);
+                });
+            }).start();
         });
+    }
+
+    void applyItems() {
+        int[] c = currentCounts();
+        store.saveCounts(c[0], c[1], c[2], System.currentTimeMillis());
+        Set<String> idx = new HashSet<>();
+        Set<String> done = store.mediaDone();
+        boolean doneChanged = false;
+        for (Td.Item it : items) {
+            idx.add(Meta.dedupeKey(it.name, it.size));
+            if (it.mediaKey != null && !it.mediaKey.isEmpty()
+                    && done.add(it.mediaKey)) doneChanged = true;
+        }
+        store.saveIndexKeys(idx);
+        if (doneChanged) store.saveMediaDone(done);
+        IndexStore.upsertAll(this, items);
+        render();
+    }
+
+    List<VaultIndex.Record> readLocalIndex() {
+        File f = ChannelIndexSync.localIndexFile(this);
+        if (!f.exists()) return new ArrayList<>();
+        try {
+            byte[] bytes = java.nio.file.Files.readAllBytes(f.toPath());
+            return VaultIndex.parseJson(new String(bytes, "UTF-8"));
+        } catch (Exception e) { return new ArrayList<>(); }
+    }
+
+    void mergeIndexRecords(List<VaultIndex.Record> records) {
+        List<VaultIndex.Record> scanned = new ArrayList<>();
+        for (Td.Item it : items) {
+            VaultIndex.Record r = new VaultIndex.Record();
+            r.name = it.name; r.folder = it.folder; r.size = it.size;
+            r.hash = it.hash; r.sourceId = it.sourceId;
+            r.mediaKey = it.mediaKey == null ? "" : it.mediaKey;
+            r.uploadDate = it.date; r.messageId = it.messageId;
+            r.fileId = it.fileId; r.kind = it.kind; r.mime = it.mime;
+            scanned.add(r);
+        }
+        List<VaultIndex.Record> merged = VaultIndex.merge(scanned, records);
+        for (int i = 0; i < items.size() && i < merged.size(); i++) {
+            Td.Item it = items.get(i);
+            VaultIndex.Record r = merged.get(i);
+            it.folder = r.folder; it.hash = r.hash;
+            it.sourceId = r.sourceId; it.mediaKey = r.mediaKey;
+            if (it.name == null || it.name.isEmpty()) it.name = r.name;
+        }
+    }
+
+    void maybeFetchChannelIndex() {
+        if (td == null || td.indexMessageId == 0 || td.indexFileId == 0) return;
+        if (td.indexMessageId == store.mergedIndexMessageId()
+                && ChannelIndexSync.localIndexFile(this).exists()) return;
+        pendingIndexFileId = td.indexFileId;
+        pendingIndexMessageId = td.indexMessageId;
+        if (td.indexLocalPath != null && !td.indexLocalPath.isEmpty()
+                && new File(td.indexLocalPath).exists()) {
+            onIndexDownloaded(new File(td.indexLocalPath));
+            return;
+        }
+        td.send(new TdApi.DownloadFile(td.indexFileId, 8, 0, 0, false), r -> {
+            if (r instanceof TdApi.File) onFileUpdate((TdApi.File) r);
+            else { pendingIndexFileId = 0; pendingIndexMessageId = 0; }
+        });
+    }
+
+    void onIndexDownloaded(File downloaded) {
+        final long messageId = pendingIndexMessageId;
+        pendingIndexFileId = 0; pendingIndexMessageId = 0;
+        new Thread(() -> {
+            try {
+                byte[] bytes = java.nio.file.Files.readAllBytes(downloaded.toPath());
+                List<VaultIndex.Record> records =
+                        VaultIndex.parseJson(new String(bytes, "UTF-8"));
+                if (records.isEmpty()) return;
+                // Keep our own copy so the next refresh merges instantly.
+                File local = ChannelIndexSync.localIndexFile(this);
+                try (java.io.FileOutputStream out = new java.io.FileOutputStream(local)) {
+                    out.write(bytes);
+                }
+                mergeIndexRecords(records);
+                store.setMergedIndexMessageId(messageId);
+                store.setIndexMessageId(messageId);
+                runOnUiThread(this::applyItems);
+            } catch (Exception ignored) {}
+        }).start();
     }
 
     // ---------- gallery ----------
@@ -829,6 +930,10 @@ public final class MainActivity extends Activity {
     void onFileUpdate(TdApi.File f) {
         if (f.local != null && f.local.isDownloadingCompleted
                 && f.local.path != null && !f.local.path.isEmpty()) {
+            if (pendingIndexFileId != 0 && f.id == pendingIndexFileId) {
+                onIndexDownloaded(new File(f.local.path));
+                return;
+            }
             Td.Item it = downloading.remove(f.id);
             if (it != null) {
                 // Original file download (explicit Download button only).
@@ -1780,8 +1885,9 @@ public final class MainActivity extends Activity {
             for (Store.Failed f : failed) {
                 if (queued >= allowance) break;
                 if (f.sourcePath == null || f.sourcePath.isEmpty()) continue;
-                File copy = new File(dir, "retry-" + System.nanoTime()
-                        + "-" + new File(f.name).getName());
+                File sub = new File(dir, "retry-" + System.nanoTime());
+                sub.mkdirs();
+                File copy = new File(sub, new File(f.name).getName());
                 boolean okCopy = false;
                 try (InputStream in = getContentResolver()
                         .openInputStream(Uri.parse(f.sourcePath));
@@ -2142,7 +2248,9 @@ public final class MainActivity extends Activity {
             dir.mkdirs();
             int queued = 0;
             for (Picked p : picked) {
-                File copy = new File(dir, System.currentTimeMillis() + "-" + new File(p.name).getName());
+                File sub = new File(dir, System.currentTimeMillis() + "-" + System.nanoTime());
+                sub.mkdirs();
+                File copy = new File(sub, new File(p.name).getName());
                 String hash = null;
                 try (InputStream in = getContentResolver().openInputStream(p.uri);
                      OutputStream out = new FileOutputStream(copy)) {

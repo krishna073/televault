@@ -23,11 +23,15 @@ Target: Pixel 8 (arm64-v8a only in the APK).
   Duplicate Cleaner, TV Mode (KD TV Cast), Trip Album, Trash (30-day),
   Document Search. The local index (`index.tsv`: name, size, folder, upload
   date, source MediaStore id/path, Telegram message/file ids, SHA-256 hash,
-  kind, mime) is ready for these; captions also carry folder/name/hash/src.
+  kind, mime, media key) is ready for these. Since v1.0.5 channel
+  captions are one clean line ("📁 Pictures / Screenshots") with the
+  original file name; metadata lives in a hidden televault-index.json
+  channel file (throttled sync, only the latest kept, not counted in the
+  daily limit). Legacy TELEVAULT/1 captions still parse and merge.
 
 ## Build
 
-`./build-manual.sh 1.0.4 5` — manual javac + d8 + aapt2 (no Gradle).
+`./build-manual.sh 1.0.5 6` — manual javac + d8 + aapt2 (no Gradle).
 Signing key: `signing/televault.keystore` + `signing/pass.txt` — private,
 never deliver, reuse for every update.
 
@@ -50,8 +54,9 @@ never deliver, reuse for every update.
 
 ## Tests
 
-- `test/MetaTest.java` — 148 JVM checks: caption round-trip (folder/name/
-  hash/source id, special chars), dedupe keys, 2 GB limit, human sizes,
+- `test/MetaTest.java` — 167 JVM checks: clean + legacy caption parsing,
+  hidden index JSON round-trip/merge/throttle, dedupe keys, 2 GB limit,
+  human sizes,
   phone masking, friendly errors, daily-limit logic, Asia/Dhaka date
   rollover, flood-wait parsing. All pass.
 - `test/RenderTest.java` — Robolectric renders of setup/home/gallery/
@@ -86,7 +91,7 @@ never deliver, reuse for every update.
 `io.github.tdlib-android:core:0.1.7` from Maven Central, verify its
 SHA-256 is `806f46c3bb0a5dbb38282fd72ec1f89c72566f4f3363be2c6190e8814acb2a6b`,
 place it at `libs/core-0.1.7.aar`, then run
-`./build-manual.sh 1.0.4 5`. Signing keystore is private and not in git;
+`./build-manual.sh 1.0.5 6`. Signing keystore is private and not in git;
 a fresh clone must generate its own key (updates then will not install
 over Krishna's builds).
 
@@ -166,3 +171,17 @@ over Krishna's builds).
   the list. Failed files are never marked done and never deleted from
   the phone; auto scans do not silently re-queue a listed file the same
   day (Retry all any time, or a later day's scan).
+
+## v1.0.5 (30 Dec 2026, versionCode 6)
+
+- Clean channel messages (Krishna chose "name + folder"): new uploads keep
+  the original file name (no numeric prefix) and a one-line caption
+  "📁 Pictures / Screenshots" / "📁 WhatsApp Images" / "📁 DCIM / Camera".
+- Metadata moved to a hidden `televault-index.json` document in the channel
+  (name, exact folder, size, hash, source/media key, upload date, Telegram
+  message/file ids). Synced after upload batches, throttled to at most
+  4/day with a 10-minute gap, never counted in the daily file limit, and
+  the previous index message is deleted so only the latest remains.
+- Back-compat: legacy `TELEVAULT/1` captions still parse; refresh merges
+  the channel index (exact folders, media keys for dedupe/takeover);
+  existing channel messages are not edited or deleted.

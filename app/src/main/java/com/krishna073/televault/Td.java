@@ -259,13 +259,26 @@ public final class Td {
         public String hash = "";
         public int duration = 0;
         public long sourceId = 0;
+        public String mediaKey = ""; // from channel index merge, may be empty
     }
 
     public interface ItemsCallback { void run(List<Item> items, String error); }
 
-    /** Scan channel history (newest first), capped, and parse TeleVault captions. */
+    /** Newest hidden index file seen by the last scan (0 = none), plus any
+     *  older index messages to clean up. The index file itself is never
+     *  shown in the gallery. */
+    public volatile long indexMessageId = 0;
+    public volatile int indexFileId = 0;
+    public volatile String indexLocalPath = "";
+    public final java.util.List<Long> oldIndexMessageIds =
+            java.util.Collections.synchronizedList(new ArrayList<>());
+
+    /** Scan channel history (newest first), capped, and parse TeleVault
+     *  captions (legacy TELEVAULT/1 and clean 📁 lines both). */
     public void scanHistory(int cap, ItemsCallback cb) {
         List<Item> out = new ArrayList<>();
+        indexMessageId = 0; indexFileId = 0; indexLocalPath = "";
+        oldIndexMessageIds.clear();
         scanPage(0, cap, out, cb);
     }
 
@@ -280,7 +293,20 @@ public final class Td {
             for (TdApi.Message m : ms.messages) {
                 lastId = m.id;
                 Item it = parseMessage(m);
-                if (it != null) out.add(it);
+                if (it == null) continue;
+                if (VaultIndex.isIndexFile(it.name)) {
+                    // Hidden metadata file: remember the newest, queue
+                    // older ones for cleanup, never show it as a file.
+                    if (indexMessageId == 0) {
+                        indexMessageId = it.messageId;
+                        indexFileId = it.fileId;
+                        indexLocalPath = it.localPath == null ? "" : it.localPath;
+                    } else {
+                        oldIndexMessageIds.add(it.messageId);
+                    }
+                    continue;
+                }
+                out.add(it);
             }
             if (out.size() >= cap || ms.messages.length < 2) cb.run(out, null);
             else scanPage(lastId, cap, out, cb);

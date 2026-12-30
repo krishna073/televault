@@ -32,6 +32,7 @@ public final class IndexStore {
         public String hash = "";         // SHA-256 hex, may be empty for old files
         public String kind = "file";
         public String mime = "";
+        public String mediaKey = "";    // auto-backup dedupe key, may be empty
     }
 
     private static File file(Context c) { return new File(c.getFilesDir(), "index.tsv"); }
@@ -58,6 +59,7 @@ public final class IndexStore {
                 e.hash = p[8];
                 e.kind = p[9];
                 e.mime = Meta.dec(p[10]);
+                e.mediaKey = p.length > 11 ? Meta.dec(p[11]) : "";
                 out.add(e);
             }
         } catch (Exception ignored) {}
@@ -72,7 +74,12 @@ public final class IndexStore {
             if (e == null) { e = new Entry(); byMsg.put(it.messageId, e); }
             e.name = it.name;
             e.size = it.size;
-            e.folder = it.folder;
+            // A clean caption may only carry a display folder ("WhatsApp
+            // Images"); never overwrite an exact path we already know.
+            boolean scannedExact = it.folder != null && it.folder.contains("/");
+            boolean knownExact = e.folder != null && e.folder.contains("/");
+            if (scannedExact || !knownExact) e.folder = it.folder;
+            if (it.mediaKey != null && !it.mediaKey.isEmpty()) e.mediaKey = it.mediaKey;
             e.uploadDate = it.date;
             if (it.sourceId != 0) e.sourceId = it.sourceId;
             e.messageId = it.messageId;
@@ -94,6 +101,7 @@ public final class IndexStore {
                 // keep any richer fields already known
                 if (entry.sourcePath == null || entry.sourcePath.isEmpty()) entry.sourcePath = e.sourcePath;
                 if (entry.sourceId == 0) entry.sourceId = e.sourceId;
+                if (entry.mediaKey == null || entry.mediaKey.isEmpty()) entry.mediaKey = e.mediaKey;
                 all.set(i, entry);
                 replaced = true;
                 break;
@@ -111,10 +119,28 @@ public final class IndexStore {
                 w.write(Meta.enc(e.name) + "\t" + e.size + "\t" + Meta.enc(e.folder) + "\t"
                         + e.uploadDate + "\t" + e.sourceId + "\t" + Meta.enc(e.sourcePath) + "\t"
                         + e.messageId + "\t" + e.fileId + "\t" + (e.hash == null ? "" : e.hash) + "\t"
-                        + e.kind + "\t" + Meta.enc(e.mime) + "\n");
+                        + e.kind + "\t" + Meta.enc(e.mime)
+                        + "\t" + Meta.enc(e.mediaKey == null ? "" : e.mediaKey) + "\n");
             }
         } catch (Exception ignored) { return; }
         tmp.renameTo(file(c));
+    }
+
+    /** All local entries as channel-index records (for televault-index.json). */
+    public static List<VaultIndex.Record> records(Context c) {
+        List<VaultIndex.Record> out = new ArrayList<>();
+        for (Entry e : load(c)) out.add(toRecord(e));
+        return out;
+    }
+
+    public static VaultIndex.Record toRecord(Entry e) {
+        VaultIndex.Record r = new VaultIndex.Record();
+        r.name = e.name; r.folder = e.folder; r.size = e.size; r.hash = e.hash;
+        r.sourceId = e.sourceId; r.mediaKey = e.mediaKey == null ? "" : e.mediaKey;
+        r.sourcePath = e.sourcePath; r.uploadDate = e.uploadDate;
+        r.messageId = e.messageId; r.fileId = e.fileId;
+        r.kind = e.kind; r.mime = e.mime;
+        return r;
     }
 
     private static long parseLong(String s) {

@@ -159,6 +159,33 @@ public final class Store {
     public Set<String> mediaDone() { return new HashSet<>(p.getStringSet("mediaDone", new HashSet<>())); }
     public void saveMediaDone(Set<String> s) { p.edit().putStringSet("mediaDone", s).apply(); }
 
+    // ---- hidden channel index sync (televault-index.json, v1.0.5) ----
+    // Throttled to a few times a day; never counted in the daily file limit.
+    public long lastIndexSyncAt() { return p.getLong("indexSyncAt", 0); }
+    public int indexSyncsToday() {
+        String today = Meta.todayKey(System.currentTimeMillis());
+        return today.equals(p.getString("indexSyncDay", ""))
+                ? p.getInt("indexSyncCount", 0) : 0;
+    }
+    public void recordIndexSyncAttempt() {
+        String today = Meta.todayKey(System.currentTimeMillis());
+        int count = today.equals(p.getString("indexSyncDay", ""))
+                ? p.getInt("indexSyncCount", 0) : 0;
+        p.edit().putString("indexSyncDay", today)
+                .putInt("indexSyncCount", count + 1)
+                .putLong("indexSyncAt", System.currentTimeMillis()).apply();
+    }
+    /** Message id of the index file currently in the channel (0 = none known). */
+    public long indexMessageId() { return p.getLong("indexMessageId", 0); }
+    public void setIndexMessageId(long id) {
+        p.edit().putLong("indexMessageId", id).apply();
+    }
+    /** Index message already downloaded + merged on this phone. */
+    public long mergedIndexMessageId() { return p.getLong("mergedIndexMessageId", 0); }
+    public void setMergedIndexMessageId(long id) {
+        p.edit().putLong("mergedIndexMessageId", id).apply();
+    }
+
     // ---- Needs attention: persistent failed uploads ----
     public static final class Failed {
         public String key = "", name = "", folder = "", reason = "";

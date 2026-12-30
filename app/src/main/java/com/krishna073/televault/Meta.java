@@ -9,21 +9,50 @@ public final class Meta {
     public static final String PREFIX = "TELEVAULT/1";
     public static final long MAX_FILE_BYTES = 2_000_000_000L; // Telegram non-Premium limit ~2GB
 
-    /** Caption format (parseable, survives in the channel):
-     *  TELEVAULT/1
-     *  folder=<url-encoded>
-     *  name=<url-encoded>            */
+    /** Clean caption (v1.0.5+, Krishna chose "name + folder"): the document
+     *  keeps its original file name and the caption is one readable line,
+     *  "📁 Pictures / Screenshots". Hash/source/exact-path metadata lives in
+     *  the hidden televault-index.json channel file (VaultIndex), not here.
+     *  Legacy TELEVAULT/1 captions are still parsed below. */
     public static String makeCaption(String folder, String name) {
         return makeCaption(folder, name, null, 0);
     }
 
     public static String makeCaption(String folder, String name, String hash, long sourceId) {
-        StringBuilder sb = new StringBuilder(PREFIX);
-        sb.append("\nfolder=").append(enc(folder == null || folder.isEmpty() ? "All files" : folder));
-        sb.append("\nname=").append(enc(name == null ? "" : name));
-        if (hash != null && !hash.isEmpty()) sb.append("\nhash=").append(hash);
-        if (sourceId != 0) sb.append("\nsrc=").append(sourceId);
-        return sb.toString();
+        return "\uD83D\uDCC1 " + folderCaptionDisplay(folder);
+    }
+
+    /** Readable folder for a caption: "DCIM / Camera",
+     *  "Pictures / Screenshots"; long app paths collapse to the folder the
+     *  user recognises ("Android/media/com.whatsapp/WhatsApp/Media/
+     *  WhatsApp Images" -> "WhatsApp Images"). Exact path is in the index. */
+    public static String folderCaptionDisplay(String folder) {
+        String f = folder == null ? "" : folder.trim().replace('\\', '/');
+        while (f.startsWith("/")) f = f.substring(1);
+        while (f.endsWith("/")) f = f.substring(0, f.length() - 1);
+        if (f.isEmpty() || f.equals("All files")) return "All files";
+        String lower = f.toLowerCase(Locale.US);
+        if (lower.startsWith("android/media/") || lower.startsWith("android/data/"))
+            return folderDisplayName(f);
+        return f.replace("/", " / ");
+    }
+
+    /** Folder path back from a clean caption line: "Pictures / Screenshots"
+     *  -> "Pictures/Screenshots" (exact); a display-only name like
+     *  "WhatsApp Images" stays as-is until the channel index merge restores
+     *  the exact path. */
+    public static String folderFromCaptionDisplay(String display) {
+        if (display == null) return "All files";
+        String d = display.trim();
+        if (d.isEmpty()) return "All files";
+        StringBuilder sb = new StringBuilder();
+        for (String seg : d.split("/")) {
+            String t = seg.trim();
+            if (t.isEmpty()) continue;
+            if (sb.length() > 0) sb.append('/');
+            sb.append(t);
+        }
+        return sb.length() == 0 ? "All files" : sb.toString();
     }
 
     public static final class Parsed {
@@ -39,7 +68,18 @@ public final class Meta {
         p.name = fallbackName == null ? "" : fallbackName;
         if (caption == null) return p;
         String[] lines = caption.split("\n");
-        if (lines.length == 0 || !PREFIX.equals(lines[0].trim())) return p;
+        if (lines.length == 0) return p;
+        String first = lines[0].trim();
+        // Clean caption (v1.0.5+): "📁 Pictures / Screenshots". The file
+        // name is the document's own original name (fallbackName).
+        if (first.startsWith("\uD83D\uDCC1")) {
+            p.ours = true;
+            p.folder = folderFromCaptionDisplay(
+                    first.substring("\uD83D\uDCC1".length()).trim());
+            return p;
+        }
+        // Legacy caption (v1.0–v1.0.4): TELEVAULT/1 + encoded fields.
+        if (!PREFIX.equals(first)) return p;
         p.ours = true;
         for (int i = 1; i < lines.length; i++) {
             String ln = lines[i].trim();

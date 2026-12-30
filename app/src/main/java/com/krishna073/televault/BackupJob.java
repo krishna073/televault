@@ -64,7 +64,16 @@ public final class BackupJob extends JobService {
                     }
                     @Override public void onFinished(int ok, int failed, boolean cancelled) {
                         if (ok > 0) notifyUser("TeleVault: " + ok + " file(s) backed up.");
-                        finish(params);
+                        // Hidden index catches up after the batch
+                        // (throttled; not counted in the daily limit).
+                        if (ok > 0 && !cancelled && ChannelIndexSync.maybeSync(
+                                BackupJob.this, td, store, () -> finish(params))) {
+                            // Safety: never hold the job open forever.
+                            new android.os.Handler(getMainLooper()).postDelayed(
+                                    () -> finish(params), 90_000);
+                        } else {
+                            finish(params);
+                        }
                     }
                 });
                 new Thread(() -> {
@@ -77,7 +86,10 @@ public final class BackupJob extends JobService {
                 }).start();
             }
             @Override public void onChannelProblem(String m) { finish(params); }
-            @Override public void onUpdate(TdApi.Update u) { if (uploader != null) uploader.handleUpdate(u); }
+            @Override public void onUpdate(TdApi.Update u) {
+                if (uploader != null) uploader.handleUpdate(u);
+                ChannelIndexSync.handleUpdate(td, store, u);
+            }
             @Override public void onError(String m) { finish(params); }
         });
         td.start();
@@ -86,7 +98,10 @@ public final class BackupJob extends JobService {
 
     private void runOnUi(Runnable r) { new android.os.Handler(getMainLooper()).post(r); }
 
+    private boolean finished = false;
     private void finish(JobParameters params) {
+        if (finished) return;
+        finished = true;
         if (td != null) { td.close(); td = null; }
         jobFinished(params, false);
     }

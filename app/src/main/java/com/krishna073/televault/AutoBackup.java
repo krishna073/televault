@@ -188,14 +188,18 @@ public final class AutoBackup {
     private static long dirSize(File dir) {
         long total = 0;
         File[] files = dir.listFiles();
-        if (files != null) for (File f : files) if (f.isFile()) total += f.length();
+        if (files != null) for (File f : files)
+            total += f.isDirectory() ? dirSize(f) : f.length();
         return total;
     }
 
     private static void clearDir(File dir) {
         File[] files = dir.listFiles();
         if (files == null) return;
-        for (File f : files) if (f.isFile()) { try { f.delete(); } catch (Exception ignored) {} }
+        for (File f : files) {
+            if (f.isDirectory()) clearDir(f);
+            try { f.delete(); } catch (Exception ignored) {}
+        }
     }
 
     private static void collect(Context ctx, Uri collection, List<Media> out, ScanResult r) {
@@ -251,10 +255,12 @@ public final class AutoBackup {
 
     private static File copyToCache(Context ctx, Media m, File dir,
                                     String[] hashOut, String[] errOut) {
-        // Unique copy name per queueing: re-copying the same phone file
-        // must never overwrite a copy that is queued or uploading.
-        File out = new File(dir, m.id + "-" + System.nanoTime()
-                + "-" + new File(m.name).getName());
+        // Original file name only (v1.0.5): Telegram shows the local
+        // basename, so uniqueness lives in a per-job subfolder, never in
+        // a numeric prefix on the name Krishna sees in the channel.
+        File sub = new File(dir, m.id + "-" + System.nanoTime());
+        sub.mkdirs();
+        File out = new File(sub, new File(m.name).getName());
         try (InputStream in = ctx.getContentResolver().openInputStream(m.uri);
              FileOutputStream fos = new FileOutputStream(out)) {
             if (in == null) { errOut[0] = "file could not be opened"; return null; }

@@ -1,6 +1,7 @@
 import com.krishna073.televault.Meta;
 import com.krishna073.televault.PreviewCache;
 import com.krishna073.televault.UpdateCheck;
+import com.krishna073.televault.VaultIndex;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -22,18 +23,45 @@ public class MetaTest {
     }
 
     public static void main(String[] args) throws Exception {
-        String cap = Meta.makeCaption("Family Trip", "IMG 001.jpg", "abc123", 4242);
-        Meta.Parsed p = Meta.parseCaption(cap, "fallback.jpg");
-        check(p.ours, "caption recognised as ours");
-        check(p.folder.equals("Family Trip"), "folder round-trip with space");
-        check(p.name.equals("IMG 001.jpg"), "name round-trip with space");
-        check(p.hash.equals("abc123"), "hash round-trip");
-        check(p.sourceId == 4242, "source id round-trip");
+        // Clean caption (v1.0.5): one readable folder line, no metadata.
+        String cap = Meta.makeCaption("Pictures/Screenshots", "IMG 001.jpg", "abc123", 4242);
+        check(cap.equals("\uD83D\uDCC1 Pictures / Screenshots"),
+                "clean caption is folder only");
+        check(!cap.contains("hash") && !cap.contains("abc123") && !cap.contains("%2F"),
+                "clean caption carries no encoded metadata");
+        Meta.Parsed p = Meta.parseCaption(cap, "IMG 001.jpg");
+        check(p.ours, "clean caption recognised as ours");
+        check(p.folder.equals("Pictures/Screenshots"), "clean caption exact folder back");
+        check(p.name.equals("IMG 001.jpg"), "name is original document name");
+        check(Meta.makeCaption("DCIM/Camera", "x.jpg")
+                .equals("\uD83D\uDCC1 DCIM / Camera"), "clean caption DCIM/Camera");
+        check(Meta.makeCaption(
+                "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images",
+                "IMG-1.jpg").equals("\uD83D\uDCC1 WhatsApp Images"),
+                "long WhatsApp path collapses to display folder");
+        check(Meta.makeCaption("All files", "x.pdf")
+                .equals("\uD83D\uDCC1 All files"), "clean caption All files");
+        Meta.Parsed pw = Meta.parseCaption("\uD83D\uDCC1 WhatsApp Images", "IMG-1.jpg");
+        check(pw.ours && pw.folder.equals("WhatsApp Images"),
+                "display-only folder parsed until index merge");
 
-        String cap2 = Meta.makeCaption("Camera", "a=b&c+d.mp4");
-        Meta.Parsed p2 = Meta.parseCaption(cap2, "x");
-        check(p2.name.equals("a=b&c+d.mp4"), "special chars in name round-trip");
-        check(p2.hash.isEmpty() && p2.sourceId == 0, "optional fields absent");
+        // Legacy caption (v1.0-v1.0.4) still parses fully.
+        String legacy = "TELEVAULT/1\nfolder=Android%2Fmedia%2Fcom.whatsapp%2FWhatsApp"
+                + "%2FMedia%2FWhatsApp+Images\nname=IMG-20260607-WA0019.jpg"
+                + "\nhash=c0a350f9\nsrc=21119";
+        Meta.Parsed pl = Meta.parseCaption(legacy,
+                "21119-236690164395558-IMG-20260607-WA0019.jpg");
+        check(pl.ours, "legacy caption recognised");
+        check(pl.folder.equals("Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images"),
+                "legacy exact folder decoded");
+        check(pl.name.equals("IMG-20260607-WA0019.jpg"),
+                "legacy original name beats prefixed document name");
+        check(pl.hash.equals("c0a350f9") && pl.sourceId == 21119,
+                "legacy hash/source still read");
+        // Dedupe identity is the same across caption formats.
+        check(Meta.dedupeKey(pl.name, 367700)
+                .equals(Meta.dedupeKey("IMG-20260607-WA0019.jpg", 367700)),
+                "dedupe same across legacy and clean formats");
 
         Meta.Parsed p3 = Meta.parseCaption("just a normal caption", "doc.pdf");
         check(!p3.ours && p3.name.equals("doc.pdf") && p3.folder.equals("All files"),
@@ -326,6 +354,58 @@ public class MetaTest {
                 "failed today blocks auto re-queue loop");
         check(!Meta.failedBlocksScan(failNow / 1000 - 86400, failNow),
                 "failed yesterday may retry on later scan");
+
+        // Hidden channel index (televault-index.json)
+        VaultIndex.Record ir = new VaultIndex.Record();
+        ir.name = "IMG \"quoted\" \\ name.jpg";
+        ir.folder = "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images";
+        ir.size = 367700; ir.hash = "c0a350f9"; ir.sourceId = 21119;
+        ir.mediaKey = "21119|367700|1798600000";
+        ir.sourcePath = "content://media/external/images/media/21119";
+        ir.uploadDate = 1798600000L; ir.messageId = 987654321L; ir.fileId = 55;
+        ir.kind = "photo"; ir.mime = "image/jpeg";
+        String json = VaultIndex.toJson(java.util.Collections.singletonList(ir), 1798600100L);
+        java.util.List<VaultIndex.Record> parsedIdx = VaultIndex.parseJson(json);
+        check(parsedIdx.size() == 1, "index json one record");
+        VaultIndex.Record pr = parsedIdx.get(0);
+        check(pr.name.equals(ir.name) && pr.folder.equals(ir.folder)
+                && pr.size == 367700 && pr.hash.equals("c0a350f9")
+                && pr.sourceId == 21119 && pr.mediaKey.equals(ir.mediaKey)
+                && pr.messageId == 987654321L && pr.fileId == 55
+                && pr.kind.equals("photo"), "index json round-trip all fields");
+        check(VaultIndex.parseJson("not json").isEmpty(), "damaged index parses empty");
+        check(VaultIndex.parseJson("").isEmpty(), "empty index parses empty");
+        check(VaultIndex.isIndexFile("televault-index.json")
+                && !VaultIndex.isIndexFile("IMG-1.jpg"), "index file recognised");
+
+        // Merge: clean-caption scan (display folder) + index (exact path)
+        VaultIndex.Record scanned = new VaultIndex.Record();
+        scanned.name = "IMG-20260607-WA0019.jpg";
+        scanned.folder = "WhatsApp Images";
+        scanned.size = 367700; scanned.messageId = 987654321L; scanned.fileId = 77;
+        java.util.List<VaultIndex.Record> merged = VaultIndex.merge(
+                java.util.Collections.singletonList(scanned), parsedIdx);
+        check(merged.get(0).folder.equals(ir.folder),
+                "index merge restores exact folder");
+        check(merged.get(0).mediaKey.equals(ir.mediaKey)
+                && merged.get(0).hash.equals("c0a350f9")
+                && merged.get(0).fileId == 77,
+                "index merge fills media key/hash, scanned file id wins");
+        // Merge by name+size when message ids differ (rebuilt/second account)
+        VaultIndex.Record scanned2 = VaultIndex.copy(scanned);
+        scanned2.name = ir.name; scanned2.messageId = 111; scanned2.hash = "";
+        check(VaultIndex.merge(java.util.Collections.singletonList(scanned2), parsedIdx)
+                .get(0).folder.equals(ir.folder),
+                "index merge by name+size dedupe identity");
+
+        // Index sync throttle: first immediately, then few/day with a gap
+        long t0 = 1798600000000L;
+        check(VaultIndex.shouldSync(0, 0, t0), "first index sync immediate");
+        check(!VaultIndex.shouldSync(t0, 1, t0 + 60_000), "index sync gap enforced");
+        check(VaultIndex.shouldSync(t0, 1, t0 + VaultIndex.MIN_SYNC_GAP_MS),
+                "index sync allowed after gap");
+        check(!VaultIndex.shouldSync(t0, VaultIndex.MAX_SYNCS_PER_DAY,
+                t0 + 6 * 3600_000L), "index sync daily cap enforced");
 
         System.out.println("ALL " + passed + " TESTS PASSED");
     }

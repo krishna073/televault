@@ -323,6 +323,7 @@ public final class Uploader {
             e.messageId = currentMessageId;
             e.fileId = currentFileId;
             e.hash = done.hash == null ? "" : done.hash;
+            e.mediaKey = done.mediaKey == null ? "" : done.mediaKey;
             String lower = done.name == null ? "" : done.name.toLowerCase(java.util.Locale.US);
             e.kind = (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")
                     || lower.endsWith(".webp") || lower.endsWith(".heic")) ? "photo"
@@ -349,7 +350,14 @@ public final class Uploader {
     }
 
     private void cleanup(Job j) {
-        if (j.deleteAfter && j.file != null) { try { j.file.delete(); } catch (Exception ignored) {} }
+        if (j.deleteAfter && j.file != null) {
+            try { j.file.delete(); } catch (Exception ignored) {}
+            // Per-job subfolder (original basename inside): remove if empty.
+            try {
+                File parent = j.file.getParentFile();
+                if (parent != null) parent.delete();
+            } catch (Exception ignored) {}
+        }
     }
 
     private void finish() {
