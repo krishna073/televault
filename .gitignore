@@ -1,0 +1,30 @@
+# Signing material — NEVER commit
+signing/
+*.keystore
+*.jks
+pass.txt
+
+# Build outputs and caches
+.build/
+*.apk
+*.aab
+test-render-*.png
+
+# TDLib prebuilt AAR (40 MB, fetched from Maven Central — see README)
+libs/*.aar
+
+# Verification scratch (cloned upstream repo, extracted AAR)
+verify/
+
+# Credentials / secrets
+*.env
+.env*
+credentials*
+*secret*
+*.pem
+*.key
+
+# Misc
+.muse-github-snapshot-sync.json
+*.muse-github-snapshot-sync.json.tmp-*
+.DS_Store

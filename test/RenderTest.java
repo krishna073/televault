@@ -1,0 +1,92 @@
+package com.krishna073.televault;
+
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.view.View;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
+import org.robolectric.annotation.GraphicsMode;
+import org.robolectric.shadows.ShadowLooper;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 34, qualifiers = "w412dp-h915dp",
+        manifest = "/home/hatch/workspace/televault/.build/build1/AndroidManifest.xml",
+        resourceDir = "/home/hatch/workspace/televault/app/src/main/res")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+public class RenderTest {
+
+    private void shot(MainActivity a, String name) throws Exception {
+        ShadowLooper.idleMainLooper();
+        View root = a.getWindow().getDecorView();
+        int w = 1080, h = 2400;
+        root.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
+        root.layout(0, 0, w, h);
+        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        root.draw(new Canvas(bmp));
+        File out = new File("/home/hatch/workspace/televault/" + name);
+        try (FileOutputStream fos = new FileOutputStream(out)) {
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
+        }
+        assertTrue(out.length() > 10000);
+        System.out.println("rendered " + out.getAbsolutePath() + " " + out.length() + " bytes");
+    }
+
+    @Test public void renderScreens() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        assertNotNull(a);
+        // first launch: setup screen (no credentials stored)
+        assertTrue(a.screen.equals("setup"));
+        shot(a, "test-render-setup.png");
+
+        // seed a logged-in look for home/settings renders (sample data only)
+        a.store.saveIdentity(1, 111, "Krishna", "+8801712345678");
+        a.store.saveIdentity(2, 222, "Krishna Backup", "+8801812345678");
+        a.store.setTakeoverNote("Account 2 is an administrator of the TELEVAULT channel. "
+                + "If one account is lost, the other keeps full control of every file.");
+        a.store.saveCounts(12480, 9200, 840, System.currentTimeMillis());
+        List<Td.Item> items = new ArrayList<>();
+        String[][] seed = {
+                {"IMG_20261230_001.jpg", "photo", "Camera", "4200000"},
+                {"family-trip.mp4", "video", "Family", "184000000"},
+                {"passport-scan.pdf", "file", "Documents", "840000"},
+                {"IMG_20261229_114.jpg", "photo", "Camera", "3100000"},
+        };
+        for (int i = 0; i < seed.length; i++) {
+            Td.Item it = new Td.Item();
+            it.messageId = 1000 + i;
+            it.name = seed[i][0];
+            it.kind = seed[i][1];
+            it.folder = seed[i][2];
+            it.size = Long.parseLong(seed[i][3]);
+            it.date = (int) (System.currentTimeMillis() / 1000) - i * 86400;
+            items.add(it);
+        }
+        a.items = items;
+        a.store.addFolder("Family");
+        a.store.addFolder("Documents");
+        a.screen = "home";
+        a.render();
+        shot(a, "test-render-home.png");
+
+        a.screen = "gallery";
+        a.render();
+        shot(a, "test-render-gallery.png");
+
+        a.screen = "settings";
+        a.render();
+        shot(a, "test-render-settings.png");
+
+    }
+}
