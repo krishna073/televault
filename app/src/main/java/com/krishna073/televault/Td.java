@@ -101,7 +101,10 @@ public final class Td {
         p.systemLanguageCode = "en";
         p.deviceModel = Build.MODEL == null ? "Android" : Build.MODEL;
         p.systemVersion = Build.VERSION.RELEASE == null ? "" : Build.VERSION.RELEASE;
-        p.applicationVersion = "1.0";
+        try {
+            p.applicationVersion = ctx.getPackageManager()
+                    .getPackageInfo(ctx.getPackageName(), 0).versionName;
+        } catch (Exception e) { p.applicationVersion = "1.0.1"; }
         send(p, r -> { if (r instanceof TdApi.Error) listener.onError(errText((TdApi.Error) r)); });
     }
 
@@ -242,6 +245,7 @@ public final class Td {
         public int thumbFileId = 0;
         public String localPath = "";
         public String hash = "";
+        public int duration = 0;
         public long sourceId = 0;
     }
 
@@ -310,6 +314,7 @@ public final class Td {
                     ? "video-" + m.id + ".mp4" : v.video.fileName;
             it.mime = v.video.mimeType == null ? "video/mp4" : v.video.mimeType;
             it.kind = "video";
+            it.duration = v.video.duration;
             it.fileId = v.video.video.id;
             it.size = sizeOf(v.video.video);
             it.localPath = localOf(v.video.video);

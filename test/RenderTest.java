@@ -18,10 +18,11 @@ import java.util.List;
 
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertEquals;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, qualifiers = "w412dp-h915dp",
-        manifest = "/home/hatch/workspace/televault/.build/build1/AndroidManifest.xml",
+        manifest = "/home/hatch/workspace/televault/.build/build2/AndroidManifest.xml",
         resourceDir = "/home/hatch/workspace/televault/app/src/main/res")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class RenderTest {
@@ -41,6 +42,23 @@ public class RenderTest {
         }
         assertTrue(out.length() > 10000);
         System.out.println("rendered " + out.getAbsolutePath() + " " + out.length() + " bytes");
+    }
+
+    private View findClickableRow(View v, String text) {
+        if (v instanceof android.widget.TextView
+                && text.equals(((android.widget.TextView) v).getText().toString())) {
+            View p = (View) v.getParent();
+            while (p != null && !p.hasOnClickListeners()) p = (View) p.getParent();
+            return p;
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View found = findClickableRow(g.getChildAt(i), text);
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 
     @Test public void renderScreens() throws Exception {
@@ -71,6 +89,7 @@ public class RenderTest {
             it.folder = seed[i][2];
             it.size = Long.parseLong(seed[i][3]);
             it.date = (int) (System.currentTimeMillis() / 1000) - i * 86400;
+            if (it.kind.equals("video")) it.duration = 161;
             items.add(it);
         }
         a.items = items;
@@ -88,5 +107,27 @@ public class RenderTest {
         a.render();
         shot(a, "test-render-settings.png");
 
+        // Preview B: gallery tap must open preview WITHOUT downloading the original
+        a.screen = "gallery";
+        a.render();
+        View row = findClickableRow(a.content, "IMG_20261230_001.jpg");
+        assertNotNull("gallery row found", row);
+        row.performClick();
+        ShadowLooper.idleMainLooper();
+        assertEquals("preview", a.screen);
+        assertTrue("viewing must not start an original download", a.downloading.isEmpty());
+        shot(a, "test-render-preview-photo.png");
+
+        // video preview variant
+        a.openPreview(items.get(1));
+        ShadowLooper.idleMainLooper();
+        assertEquals("preview", a.screen);
+        assertTrue("video preview must not download", a.downloading.isEmpty());
+        shot(a, "test-render-preview-video.png");
+
+        // document preview variant
+        a.openPreview(items.get(2));
+        ShadowLooper.idleMainLooper();
+        shot(a, "test-render-preview-file.png");
     }
 }

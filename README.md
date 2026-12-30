@@ -62,3 +62,29 @@ never deliver, reuse for every update.
   login, channel creation, upload/download, second-account takeover,
   auto backup job. First real use is a bounded test (see report).
 
+## v1.0.1 (30 Dec 2026, versionCode 2)
+
+- Preview B details card: tapping a gallery file now opens an in-app
+  preview (thumbnail only, Name/Size/Folder/Backed up) — viewing never
+  downloads the original. Download happens only via "Download original"
+  (progress + cancel; "Open downloaded file" when already saved).
+  Video preview shows play mark + duration/size badge.
+- In-app auto-update from GitHub Releases of krishna073/televault:
+  check on every app open via the releases/latest redirect route (no
+  GitHub API), "New update available" prompt (Update now / Later),
+  asset always named exactly `televault.apk`, downloaded APK verified
+  (package, newer versionCode, same signing certificate) before the
+  installer opens. Manual "Check for updates" in Settings.
+  Note: installed v1.0 has no updater, so v1.0.1 is one manual install;
+  from v1.0.1 onward updates arrive in-app.
+- Release rule: tag `vX.Y.Z`, asset named exactly `televault.apk`.
+
+## Building from a fresh clone
+
+`libs/core-0.1.7.aar` (40 MB) is not in git. Download
+`io.github.tdlib-android:core:0.1.7` from Maven Central, verify its
+SHA-256 is `806f46c3bb0a5dbb38282fd72ec1f89c72566f4f3363be2c6190e8814acb2a6b`,
+place it at `libs/core-0.1.7.aar`, then run
+`./build-manual.sh 1.0.1 2`. Signing keystore is private and not in git;
+a fresh clone must generate its own key (updates then will not install
+over Krishna's builds).

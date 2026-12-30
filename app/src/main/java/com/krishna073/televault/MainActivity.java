@@ -5,7 +5,9 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.Signature;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -49,6 +51,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.net.HttpURLConnection;
+import java.net.URL;
 
 public final class MainActivity extends Activity {
     static final int BG = 0xFF07090D, CARD = 0xFF111722, BORDER = 0xFF202A3A;
@@ -60,7 +64,7 @@ public final class MainActivity extends Activity {
     Uploader uploader;
     LinearLayout content;
     LinearLayout navBar;
-    String screen = "connecting"; // setup|phone|code|password|connecting|problem|home|gallery|folders|settings
+    String screen = "connecting"; // setup|phone|code|password|connecting|problem|home|gallery|preview|folders|settings
     String statusMsg = "";
     String problemMsg = "";
     String passwordHint = "";
@@ -69,6 +73,26 @@ public final class MainActivity extends Activity {
     String galleryFolder = null; // null = all
     final Map<Integer, List<ImageView>> thumbViews = new HashMap<>();
     final Map<Integer, Td.Item> downloading = new HashMap<>();
+    final Map<Integer, String> thumbPaths = new HashMap<>();
+    Td.Item previewItem = null;
+    int downloadPercent = -1;
+    boolean updateDialogShowing = false;
+    File pendingUpdateApk = null;
+
+    /** Single source of truth: the installed package version. */
+    String appVersion() {
+        try {
+            String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (v != null && !v.isEmpty()) return v;
+        } catch (Exception ignored) {}
+        return "1.0.1";
+    }
+    long appVersionCode() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
+        } catch (Exception e) { return 0; }
+    }
     int uploadPercent = -1;
     String uploadText = "";
 
@@ -84,6 +108,17 @@ public final class MainActivity extends Activity {
         } else {
             screen = "setup";
             render();
+        }
+        checkForUpdate(false);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (pendingUpdateApk != null && pendingUpdateApk.exists()
+                && (Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls())) {
+            File apk = pendingUpdateApk;
+            pendingUpdateApk = null;
+            launchInstaller(apk);
         }
     }
 
@@ -257,6 +292,7 @@ public final class MainActivity extends Activity {
             case "password": renderPassword(); break;
             case "problem": renderProblem(); break;
             case "gallery": renderGallery(); break;
+            case "preview": renderPreview(); break;
             case "folders": renderFolders(); break;
             case "settings": renderSettings(); break;
             case "home": renderHome(); break;
@@ -370,7 +406,7 @@ public final class MainActivity extends Activity {
             back.setOnClickListener(v -> switchAccount(other));
         }
         space(16);
-        add(tv("Version 1.0", 12, MUTED, false));
+        add(tv("Version " + appVersion(), 12, MUTED, false));
     }
 
     void renderPhone() {
@@ -602,7 +638,7 @@ public final class MainActivity extends Activity {
     void renderGallery() {
         header(); space(16);
         add(tv("Gallery", 24, TEXT, true)); space(6);
-        add(tv(items.size() + " files · tap a file to download and open it", 12, MUTED, false));
+        add(tv(items.size() + " files · tap a file to preview it", 12, MUTED, false));
         space(12);
         // folder chips
         LinearLayout chips = row();
@@ -659,7 +695,7 @@ public final class MainActivity extends Activity {
         thumb.setBackground(cardBg(0xFF173A52, 0, 12));
         thumb.setLayoutParams(new LinearLayout.LayoutParams(dp(54), dp(54)));
         r.addView(thumb);
-        if (it.thumbFileId != 0) requestThumb(it.thumbFileId, thumb);
+        if (it.thumbFileId != 0 && it.thumbFileId != it.fileId) requestThumb(it.thumbFileId, thumb);
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.setPadding(dp(12), 0, 0, 0);
@@ -672,12 +708,17 @@ public final class MainActivity extends Activity {
         texts.addView(tv(it.kind.equals("photo") ? "Photo" : it.kind.equals("video") ? "Video" : "File",
                 11, SKY, false));
         r.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        r.setOnClickListener(v -> downloadItem(it));
+        r.setOnClickListener(v -> openPreview(it));
         fullWidth(r, 0);
         return r;
     }
 
     void requestThumb(int fileId, ImageView view) {
+        String cached = thumbPaths.get(fileId);
+        if (cached != null) {
+            Bitmap bmp = BitmapFactory.decodeFile(cached);
+            if (bmp != null) { view.setImageBitmap(bmp); return; }
+        }
         List<ImageView> list = thumbViews.get(fileId);
         if (list == null) { list = new ArrayList<>(); thumbViews.put(fileId, list); }
         list.add(view);
@@ -689,19 +730,28 @@ public final class MainActivity extends Activity {
     void onFileUpdate(TdApi.File f) {
         if (f.local != null && f.local.isDownloadingCompleted
                 && f.local.path != null && !f.local.path.isEmpty()) {
+            thumbPaths.put(f.id, f.local.path);
             List<ImageView> views = thumbViews.get(f.id);
             if (views != null) {
                 Bitmap bmp = BitmapFactory.decodeFile(f.local.path);
                 if (bmp != null) for (ImageView v : views) v.setImageBitmap(bmp);
             }
             Td.Item it = downloading.remove(f.id);
-            if (it != null) saveAndOpen(it, new File(f.local.path));
+            if (it != null) {
+                downloadPercent = -1;
+                if (screen.equals("preview")) render();
+                saveAndOpen(it, new File(f.local.path));
+            }
         } else if (downloading.containsKey(f.id) && f.local != null) {
             Td.Item it = downloading.get(f.id);
             long size = it.size > 0 ? it.size : f.expectedSize;
             if (size > 0) {
                 int pct = (int) (f.local.downloadedSize * 100 / size);
-                uploadText = "Downloading " + it.name + " — " + pct + "%";
+                if (pct != downloadPercent) {
+                    downloadPercent = pct;
+                    uploadText = "Downloading " + it.name + " — " + pct + "%";
+                    if (screen.equals("preview")) render();
+                }
             }
         }
     }
@@ -712,11 +762,15 @@ public final class MainActivity extends Activity {
             return;
         }
         toast("Downloading " + it.name + " …");
+        downloadPercent = 0;
         downloading.put(it.fileId, it);
+        if (screen.equals("preview")) render();
         td.send(new TdApi.DownloadFile(it.fileId, 32, 0, 0, false), r -> {
             if (r instanceof TdApi.File) onFileUpdate((TdApi.File) r);
             else if (r instanceof TdApi.Error) {
                 downloading.remove(it.fileId);
+                downloadPercent = -1;
+                if (screen.equals("preview")) render();
                 toast(Td.errText((TdApi.Error) r));
             }
         });
@@ -786,6 +840,316 @@ public final class MainActivity extends Activity {
         }
     }
 
+
+    // ---------- preview (viewing never downloads the original) ----------
+    void openPreview(Td.Item it) {
+        previewItem = it;
+        screen = "preview";
+        render();
+    }
+
+    @Override public void onBackPressed() {
+        if (screen.equals("preview")) { screen = "gallery"; render(); }
+        else super.onBackPressed();
+    }
+
+    File downloadedCopy(Td.Item it) {
+        File cache = new File(new File(getCacheDir(), "downloads"), new File(it.name).getName());
+        if (cache.exists() && (it.size <= 0 || cache.length() == it.size)) return cache;
+        File pub = new File(new File(Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS), "TeleVault"), new File(it.name).getName());
+        if (pub.exists() && (it.size <= 0 || pub.length() == it.size)) return pub;
+        return null;
+    }
+
+    static String durationText(int seconds) {
+        if (seconds <= 0) return "";
+        int m = seconds / 60, sec = seconds % 60;
+        return String.format(Locale.US, "%d:%02d", m, sec);
+    }
+
+    LinearLayout detailRow(String label, String value, boolean divider) {
+        LinearLayout r = row();
+        r.setPadding(0, dp(7), 0, dp(7));
+        if (divider) {
+            // thin top divider via background on a wrapper is overkill; spacing separates rows
+        }
+        r.addView(tv(label, 13, MUTED, false),
+                new LinearLayout.LayoutParams(dp(92), ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView v = tv(value, 13, TEXT, true);
+        v.setGravity(Gravity.END);
+        r.addView(v, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return r;
+    }
+
+    void renderPreview() {
+        Td.Item it = previewItem;
+        if (it == null) { screen = "gallery"; renderGallery(); return; }
+        String title = it.kind.equals("photo") ? "Photo"
+                : it.kind.equals("video") ? "Video" : "File";
+        LinearLayout top = row();
+        TextView back = tv("‹", 28, TEXT, false);
+        back.setPadding(dp(4), 0, dp(16), 0);
+        back.setOnClickListener(v -> { screen = "gallery"; render(); });
+        top.addView(back);
+        TextView ttl = tv(title, 16, TEXT, true);
+        ttl.setGravity(Gravity.CENTER);
+        top.addView(ttl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        top.addView(tv("Safe ✓", 12, 0xFF2ED3A6, true));
+        add(top);
+        space(14);
+
+        FrameLayout frame = new FrameLayout(this);
+        GradientDrawable frameBg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFF173A52, 0xFF176BFF, 0xFF123B2A});
+        frameBg.setCornerRadius(dp(24));
+        frame.setBackground(frameBg);
+        ImageView img = new ImageView(this);
+        img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        frame.addView(img, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // Only the small thumbnail may load for viewing — never the original file.
+        if (it.thumbFileId != 0 && it.thumbFileId != it.fileId) {
+            requestThumb(it.thumbFileId, img);
+        } else {
+            TextView glyph = tv(it.kind.equals("video") ? "▶"
+                    : it.kind.equals("photo") ? "◧" : "▣", 44, Color.WHITE, true);
+            glyph.setGravity(Gravity.CENTER);
+            frame.addView(glyph, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        if (it.kind.equals("video")) {
+            TextView play = tv("▶", 24, 0xFF0B0D10, true);
+            play.setGravity(Gravity.CENTER);
+            GradientDrawable playBg = new GradientDrawable();
+            playBg.setShape(GradientDrawable.OVAL);
+            playBg.setColor(0xEBFFFFFF);
+            play.setBackground(playBg);
+            FrameLayout.LayoutParams playLp = new FrameLayout.LayoutParams(dp(68), dp(68));
+            playLp.gravity = Gravity.CENTER;
+            frame.addView(play, playLp);
+            String badgeText = (it.duration > 0 ? durationText(it.duration) + " · " : "")
+                    + Meta.humanSize(it.size);
+            TextView badge = tv(badgeText, 11, Color.WHITE, true);
+            badge.setPadding(dp(10), dp(5), dp(10), dp(5));
+            badge.setBackground(cardBg(0xA6000000, 0, 99));
+            FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            badgeLp.gravity = Gravity.BOTTOM | Gravity.END;
+            badgeLp.setMargins(0, 0, dp(14), dp(14));
+            frame.addView(badge, badgeLp);
+        }
+        add(frame);
+        frame.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(260)));
+        if (it.kind.equals("video")) {
+            space(8);
+            add(tv("Preview only — the full video is not downloaded.", 12, MUTED, false));
+        }
+        space(14);
+
+        LinearLayout details = card();
+        details.addView(detailRow("Name", it.name, false));
+        details.addView(detailRow("Size", Meta.humanSize(it.size), true));
+        details.addView(detailRow("Folder", it.folder, true));
+        String backedUp = new SimpleDateFormat("d MMM yyyy, h:mm a", Locale.US)
+                .format(new Date(it.date * 1000L));
+        details.addView(detailRow("Backed up", backedUp, true));
+        add(details); fullWidth(details, 0);
+
+        boolean isDownloading = downloading.containsKey(it.fileId);
+        File already = isDownloading ? null : downloadedCopy(it);
+        Button dl;
+        if (isDownloading) {
+            dl = primaryButton(downloadPercent >= 0
+                    ? "Downloading… " + downloadPercent + "%" : "Downloading…");
+            dl.setEnabled(false);
+        } else if (already != null) {
+            dl = primaryButton("Open downloaded file");
+            final File f = already;
+            dl.setOnClickListener(v -> openFile(f, it.mime));
+        } else {
+            dl = primaryButton("↓ Download original");
+            dl.setOnClickListener(v -> downloadItem(it));
+        }
+        add(dl); fullWidth(dl, 14);
+        if (isDownloading) {
+            Button cancel = ghostButton("Cancel download");
+            add(cancel); fullWidth(cancel, 10);
+            cancel.setOnClickListener(v -> {
+                downloading.remove(it.fileId);
+                downloadPercent = -1;
+                if (td != null) td.send(new TdApi.CancelDownloadFile(it.fileId, false), r -> {});
+                toast("Download cancelled.");
+                render();
+            });
+        }
+    }
+
+
+    // ---------- in-app auto-update (GitHub Releases) ----------
+    void checkForUpdate(final boolean manual) {
+        if (updateDialogShowing) return;
+        final String current = appVersion();
+        new Thread(() -> {
+            UpdateCheck.Result result = UpdateCheck.checkDetailed(current);
+            runOnUiThread(() -> {
+                if (result.newer != null) {
+                    if (!manual) {
+                        long laterUntil = getSharedPreferences("update", MODE_PRIVATE)
+                                .getLong("later_" + result.newer.version, 0);
+                        if (System.currentTimeMillis() < laterUntil) return;
+                    }
+                    showUpdateDialog(result.newer);
+                } else if (manual) {
+                    toast(result.reached
+                            ? "You are up to date (version " + current + ")."
+                            : "Could not check for updates. Check your internet and try again.");
+                }
+            });
+        }).start();
+    }
+
+    void showUpdateDialog(final UpdateCheck.Release release) {
+        if (updateDialogShowing || isFinishing()) return;
+        updateDialogShowing = true;
+        new AlertDialog.Builder(this)
+                .setTitle("New update available")
+                .setMessage("TeleVault " + release.version + " is ready. "
+                        + "You are on version " + appVersion() + ".")
+                .setPositiveButton("Update now", (d, w) -> {
+                    updateDialogShowing = false;
+                    downloadUpdate(release);
+                })
+                .setNegativeButton("Later", (d, w) -> {
+                    updateDialogShowing = false;
+                    getSharedPreferences("update", MODE_PRIVATE).edit()
+                            .putLong("later_" + release.version,
+                                    System.currentTimeMillis() + 24L * 3600 * 1000)
+                            .apply();
+                })
+                .setOnCancelListener(d -> updateDialogShowing = false)
+                .show();
+    }
+
+    void downloadUpdate(final UpdateCheck.Release release) {
+        final AlertDialog progress = new AlertDialog.Builder(this)
+                .setTitle("Downloading update")
+                .setMessage("TeleVault " + release.version + " — 0%")
+                .setCancelable(false)
+                .create();
+        progress.show();
+        new Thread(() -> {
+            File dest = null;
+            String error = null;
+            HttpURLConnection conn = null;
+            try {
+                File dir = new File(getCacheDir(), "downloads");
+                dir.mkdirs();
+                dest = new File(dir, "televault.apk");
+                conn = (HttpURLConnection) new URL(release.apkUrl).openConnection();
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(30000);
+                conn.setRequestProperty("User-Agent", "TeleVault/" + appVersion());
+                if (conn.getResponseCode() != 200)
+                    throw new Exception("GitHub answered " + conn.getResponseCode());
+                long total = conn.getContentLengthLong();
+                long done = 0;
+                int lastPct = -1;
+                try (InputStream in = conn.getInputStream();
+                     OutputStream out = new FileOutputStream(dest)) {
+                    byte[] buf = new byte[128 * 1024]; int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        done += n;
+                        if (total > 0) {
+                            int pct = (int) (done * 100 / total);
+                            if (pct != lastPct) {
+                                lastPct = pct;
+                                final int p = pct;
+                                runOnUiThread(() -> progress.setMessage(
+                                        "TeleVault " + release.version + " — " + p + "%"));
+                            }
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                error = e.getMessage();
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+            final File apk = dest;
+            final String err = error;
+            runOnUiThread(() -> {
+                progress.dismiss();
+                if (err != null || apk == null || !apk.exists()) {
+                    toast("Update download failed. Try again on a better connection.");
+                    return;
+                }
+                if (!verifyUpdateApk(apk)) {
+                    toast("The downloaded update did not verify, so it was not installed.");
+                    return;
+                }
+                pendingUpdateApk = apk;
+                if (Build.VERSION.SDK_INT >= 26
+                        && !getPackageManager().canRequestPackageInstalls()) {
+                    toast("Allow TeleVault to install updates, then come back.");
+                    try {
+                        Intent i = new Intent(android.provider.Settings
+                                .ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + getPackageName()));
+                        startActivity(i);
+                    } catch (Exception e) {
+                        pendingUpdateApk = null;
+                        toast("Open Settings → Apps → TeleVault → Install unknown apps, "
+                                + "allow it, then check for updates again.");
+                    }
+                    return;
+                }
+                pendingUpdateApk = null;
+                launchInstaller(apk);
+            });
+        }).start();
+    }
+
+    /** Same package, newer versionCode, same signing certificate as installed. */
+    boolean verifyUpdateApk(File apk) {
+        try {
+            int flags = Build.VERSION.SDK_INT >= 28
+                    ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
+            PackageInfo cand = getPackageManager().getPackageArchiveInfo(apk.getAbsolutePath(), flags);
+            PackageInfo mine = getPackageManager().getPackageInfo(getPackageName(), flags);
+            if (cand == null || !getPackageName().equals(cand.packageName)) return false;
+            long candCode = Build.VERSION.SDK_INT >= 28
+                    ? cand.getLongVersionCode() : cand.versionCode;
+            if (candCode <= appVersionCode()) return false;
+            Signature[] a = signaturesOf(cand), b = signaturesOf(mine);
+            if (a == null || b == null || a.length == 0 || a.length != b.length) return false;
+            for (int i = 0; i < a.length; i++) if (!a[i].equals(b[i])) return false;
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    static Signature[] signaturesOf(PackageInfo pi) {
+        if (Build.VERSION.SDK_INT >= 28 && pi.signingInfo != null)
+            return pi.signingInfo.getApkContentsSigners();
+        return pi.signatures;
+    }
+
+    void launchInstaller(File apk) {
+        try {
+            Uri uri = Uri.parse("content://com.krishna073.televault.files/"
+                    + Uri.encode(apk.getName()));
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            toast("Could not open the installer. Download the update from GitHub instead.");
+        }
+    }
 
     // ---------- folders ----------
     void renderFolders() {
@@ -931,11 +1295,19 @@ public final class MainActivity extends Activity {
                 + "important originals here.", 13, MUTED, false));
         add(c4); fullWidth(c4, 0); space(14);
 
+        add(tv("UPDATES", 11, MUTED, true)); space(8);
+        LinearLayout c5 = card();
+        c5.addView(tv("TeleVault version " + appVersion(), 14, TEXT, false));
+        Button checkUpdate = ghostButton("Check for updates");
+        c5.addView(checkUpdate); fullWidth(checkUpdate, 12);
+        checkUpdate.setOnClickListener(v -> checkForUpdate(true));
+        add(c5); fullWidth(c5, 0); space(14);
+
         Button logout = ghostButton("Log out Account " + store.activeSlot());
         add(logout); fullWidth(logout, 0);
         logout.setOnClickListener(v -> confirmLogout());
         space(16);
-        add(tv("TELEVAULT · Version 1.0", 12, MUTED, false));
+        add(tv("TELEVAULT · Version " + appVersion(), 12, MUTED, false));
     }
 
     interface ToggleListener { void onChange(boolean v); }

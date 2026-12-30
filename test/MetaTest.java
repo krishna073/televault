@@ -1,4 +1,5 @@
 import com.krishna073.televault.Meta;
+import com.krishna073.televault.UpdateCheck;
 
 public class MetaTest {
     static int passed = 0;
@@ -59,6 +60,20 @@ public class MetaTest {
         check(Meta.floodWaitSeconds("FLOOD_WAIT_42") == 42, "flood wait parse");
         check(Meta.floodWaitSeconds("PHONE_CODE_INVALID") == -1, "non-flood error");
         check(Meta.floodWaitSeconds(null) == -1, "null flood parse");
+
+        // update check (redirect route, no GitHub API)
+        check("1.0.1".equals(UpdateCheck.parseTagFromLocation(
+                "https://github.com/krishna073/televault/releases/tag/v1.0.1")), "tag parse v1.0.1");
+        check(UpdateCheck.parseTagFromLocation("https://github.com/login") == null, "non-tag location null");
+        check(UpdateCheck.parseTagFromLocation(null) == null, "null location null");
+        check(UpdateCheck.isNewer("1.0.1", "1.0"), "1.0.1 newer than 1.0");
+        check(!UpdateCheck.isNewer("1.0.1", "1.0.1"), "same version not newer");
+        check(!UpdateCheck.isNewer("1.0", "1.0.1"), "older not newer");
+        check(UpdateCheck.isNewer("1.10", "1.9"), "1.10 newer than 1.9");
+        check(UpdateCheck.assetUrlFor("1.0.1").equals(
+                "https://github.com/krishna073/televault/releases/download/v1.0.1/televault.apk"),
+                "asset name exactly televault.apk");
+        check(!UpdateCheck.LATEST_PAGE_URL.contains("api.github.com"), "no GitHub API route");
 
         System.out.println("ALL " + passed + " TESTS PASSED");
     }
