@@ -22,7 +22,7 @@ import static org.junit.Assert.assertEquals;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, qualifiers = "w412dp-h915dp",
-        manifest = "/home/hatch/workspace/televault/.build/build4/AndroidManifest.xml",
+        manifest = "/home/hatch/workspace/televault/.build/build5/AndroidManifest.xml",
         resourceDir = "/home/hatch/workspace/televault/app/src/main/res")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class RenderTest {
@@ -42,6 +42,28 @@ public class RenderTest {
         }
         assertTrue(out.length() > 10000);
         System.out.println("rendered " + out.getAbsolutePath() + " " + out.length() + " bytes");
+    }
+
+    private boolean hasText(View v, String text) {
+        if (v instanceof android.widget.TextView
+                && text.equals(((android.widget.TextView) v).getText().toString())) return true;
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++)
+                if (hasText(g.getChildAt(i), text)) return true;
+        }
+        return false;
+    }
+
+    private boolean hasTextContaining(View v, String text) {
+        if (v instanceof android.widget.TextView
+                && ((android.widget.TextView) v).getText().toString().contains(text)) return true;
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++)
+                if (hasTextContaining(g.getChildAt(i), text)) return true;
+        }
+        return false;
     }
 
     private View findClickableRow(View v, String text) {
@@ -81,6 +103,8 @@ public class RenderTest {
                 {"passport-scan.pdf", "file", "Download", "840000"},
                 {"IMG_20261229_114.jpg", "photo", "Pictures/Screenshots", "3100000"},
                 {"IMG-20261228-WA0001.jpg", "photo", "WhatsApp/Media/WhatsApp Images", "900000"},
+                {"IMG_20261225_077.jpg", "photo", "DCIM/Camera", "5100000"},
+                {"Screenshot_20261224.png", "photo", "Pictures/Screenshots", "700000"},
         };
         for (int i = 0; i < seed.length; i++) {
             Td.Item it = new Td.Item();
@@ -112,6 +136,21 @@ public class RenderTest {
         items.get(0).previewWidth = 900;
         items.get(0).previewHeight = 1400;
         items.get(0).fileId = 7001;
+        // second cached cover (Screenshots card); other folders have no
+        // cached thumbnail and must show the placeholder, downloading nothing
+        Bitmap sample2 = Bitmap.createBitmap(900, 700, Bitmap.Config.ARGB_8888);
+        Canvas sc2 = new Canvas(sample2);
+        for (int y = 0; y < 700; y += 8) {
+            paint.setColor(android.graphics.Color.rgb(
+                    230 - y * 140 / 700, 110 + y * 90 / 700, 90));
+            sc2.drawRect(0, y, 900, y + 8, paint);
+        }
+        File sampleFile2 = new File(cacheDir, "preview-9002.jpg");
+        try (FileOutputStream fos = new FileOutputStream(sampleFile2)) {
+            sample2.compress(Bitmap.CompressFormat.JPEG, 90, fos);
+        }
+        items.get(3).thumbFileId = 9002;
+        items.get(3).fileId = 7004;
         a.items = items;
         a.store.addFolder("Family");
         a.store.addFolder("Documents");
@@ -126,19 +165,58 @@ public class RenderTest {
         a.store.setLastAutoScan(System.currentTimeMillis() / 1000);
         a.store.saveLastScan(1240, 18, 3, 3, "");
         a.store.saveKnownPhoneFolders(java.util.Arrays.asList(
-                "DCIM/Camera", "Pictures/Screenshots", "WhatsApp/Media/WhatsApp Images", "Download"));
+                "DCIM/Camera", "Pictures/Screenshots", "WhatsApp/Media/WhatsApp Images",
+                "Download", "Telegram", "Facebook"));
+        a.store.setFolderAutoEnabled("WhatsApp/Media/WhatsApp Images", false);
         a.screen = "folders";
         a.render();
+        // Google Photos-style cards: display name, count, exact path, badge
+        assertTrue("Camera card", hasText(a.content, "Camera"));
+        assertTrue("Camera count", hasTextContaining(a.content, "3 items"));
+        assertTrue("exact path kept", hasText(a.content, "DCIM/Camera"));
+        assertTrue("Screenshots card", hasText(a.content, "Screenshots"));
+        assertTrue("safe badge", hasText(a.content, "\u2713 Safe"));
+        assertTrue("off badge", hasText(a.content, "OFF"));
+        assertTrue("folders screen downloads nothing", a.downloading.isEmpty());
         shot(a, "test-render-folders.png");
 
         a.galleryFolder = "DCIM/Camera";
         a.screen = "foldergrid";
         a.render();
+        assertTrue("grid title is display name", hasText(a.content, "Camera"));
+        assertTrue("grid Today group", hasText(a.content, "Today"));
+        assertTrue("grid Yesterday group", hasText(a.content, "Yesterday"));
+        assertTrue("grid downloads no original", a.downloading.isEmpty());
         shot(a, "test-render-foldergrid.png");
 
         a.screen = "choosefolders";
         a.render();
         shot(a, "test-render-choosefolders.png");
+
+        // Needs attention: failed list add/remove, mediaDone untouched
+        a.store.recordFailed("AQMtS5fCgu9a_-gQ4FpjDlKHgojGkyEg.mp4", "Download",
+                3100000, "Upload stalled \u2014 skipped for now",
+                "42|3100000|123", "content://media/external/video/media/42");
+        a.store.recordFailed("IMG_20261229_114.jpg", "Pictures/Screenshots",
+                3100000, "File could not be read", "43|3100000|124", "");
+        assertEquals(2, a.store.failedCount());
+        assertTrue("failures never marked done",
+                !a.store.mediaDone().contains("42|3100000|123"));
+        a.screen = "needsattention";
+        a.render();
+        assertTrue("needs attention title", hasText(a.content, "Needs attention"));
+        assertTrue("needs attention count line", hasTextContaining(a.content,
+                "2 files could not be uploaded. Everything else is safe."));
+        assertTrue("stalled reason shown", hasTextContaining(a.content, "Upload stalled"));
+        assertTrue("retry all button", hasText(a.content, "Retry all"));
+        shot(a, "test-render-needsattention.png");
+        // a later success removes it from the list
+        a.store.removeFailed("42|3100000|123",
+                "AQMtS5fCgu9a_-gQ4FpjDlKHgojGkyEg.mp4", "Download");
+        assertEquals(1, a.store.failedCount());
+        a.store.removeFailed("43|3100000|124", "IMG_20261229_114.jpg",
+                "Pictures/Screenshots");
+        assertEquals(0, a.store.failedCount());
 
         a.screen = "settings";
         a.render();

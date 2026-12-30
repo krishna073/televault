@@ -27,7 +27,7 @@ Target: Pixel 8 (arm64-v8a only in the APK).
 
 ## Build
 
-`./build-manual.sh 1.0.3 4` — manual javac + d8 + aapt2 (no Gradle).
+`./build-manual.sh 1.0.4 5` — manual javac + d8 + aapt2 (no Gradle).
 Signing key: `signing/televault.keystore` + `signing/pass.txt` — private,
 never deliver, reuse for every update.
 
@@ -50,7 +50,7 @@ never deliver, reuse for every update.
 
 ## Tests
 
-- `test/MetaTest.java` — 91 JVM checks: caption round-trip (folder/name/
+- `test/MetaTest.java` — 148 JVM checks: caption round-trip (folder/name/
   hash/source id, special chars), dedupe keys, 2 GB limit, human sizes,
   phone masking, friendly errors, daily-limit logic, Asia/Dhaka date
   rollover, flood-wait parsing. All pass.
@@ -86,7 +86,7 @@ never deliver, reuse for every update.
 `io.github.tdlib-android:core:0.1.7` from Maven Central, verify its
 SHA-256 is `806f46c3bb0a5dbb38282fd72ec1f89c72566f4f3363be2c6190e8814acb2a6b`,
 place it at `libs/core-0.1.7.aar`, then run
-`./build-manual.sh 1.0.3 4`. Signing keystore is private and not in git;
+`./build-manual.sh 1.0.4 5`. Signing keystore is private and not in git;
 a fresh clone must generate its own key (updates then will not install
 over Krishna's builds).
 
@@ -123,3 +123,46 @@ over Krishna's builds).
   other files to Downloads/<same path>; never overwrites (unique name).
 - Queue/copy capped to today's remaining daily allowance and a 200 MB
   copy-cache budget; stale auto-backup copies are cleared before a scan.
+
+## v1.0.4 (30 Dec 2026, versionCode 5)
+
+- Folders screen is now Google Photos Collections-style: 2-column folder
+  cards with a large cover (newest backed-up thumbnail already in the
+  200 MB preview cache — opening Folders downloads nothing; placeholder
+  with the folder initial when nothing is cached), display name
+  (Camera / Screenshots / WhatsApp Images), "N items" backed-up count,
+  exact path small underneath, and a status badge (✓ Safe / ON / OFF).
+  Cards sort most-backed-up first; empty legacy "Camera"/"All files"
+  defaults no longer duplicate real phone-folder cards.
+- Inside a folder: date-grouped 4-column thumbnail grid (Today /
+  Yesterday / date, Asia/Dhaka, by backup date), video duration badge,
+  tap opens Preview B+. Rendered in pages of 160 with "Show more" so a
+  3,000-file folder stays smooth; thumbnails load only for the shown
+  page and originals are never downloaded for the grid.
+- Upload queue fix: a new scan's cap now subtracts files already
+  waiting, and files already queued are skipped — repeated scans can no
+  longer stack the queue past the daily allowance (the "108 in
+  progress" bug). One scan at a time from the UI.
+- Upload stall watchdog: progress is matched by file id, local path, or
+  active same-size upload, and actively polled from TDLib every 15s, so
+  the % moves even if update events are missed. No progress shows an
+  honest waiting status (file, size, %, seconds), then the stuck pending
+  message is deleted, the queue moves to the next file, and the stuck
+  one retries after the queue — bounded per file (90s for files up to
+  10 MB, 150s to 100 MB, 240s above; max 2 retries, then skipped for
+  the next backup, never marked done, never lost). FLOOD_WAIT retries
+  delete the failed message first so they cannot duplicate. Only one
+  upload queue/TDLib client runs at a time (periodic job skips while the
+  app is connected); copy-cache budget counts copies from earlier scans
+  and copy names are unique per queueing. Long file names are
+  middle-truncated in status lines; Home Uploads card shows
+  "N queued · Today: X / 50".
+- Needs attention: a file that stalls/errors after bounded retries is
+  skipped (queue continues immediately) and recorded persistently
+  (name, exact folder, size, plain-English reason, time, media key) in
+  a dark-premium "Needs attention" list, reachable from the Home
+  Uploads card and Settings with a count. "Retry all" re-queues within
+  Wi-Fi-only + daily-limit rules; a later success removes the file from
+  the list. Failed files are never marked done and never deleted from
+  the phone; auto scans do not silently re-queue a listed file the same
+  day (Retry all any time, or a later day's scan).

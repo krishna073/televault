@@ -158,6 +158,61 @@ public final class Store {
 
     public Set<String> mediaDone() { return new HashSet<>(p.getStringSet("mediaDone", new HashSet<>())); }
     public void saveMediaDone(Set<String> s) { p.edit().putStringSet("mediaDone", s).apply(); }
+
+    // ---- Needs attention: persistent failed uploads ----
+    public static final class Failed {
+        public String key = "", name = "", folder = "", reason = "";
+        public long size = 0, timeSeconds = 0;
+        public String mediaKey = "", sourcePath = "";
+    }
+    public List<Failed> failedList() {
+        List<Failed> out = new ArrayList<>();
+        for (String line : p.getStringSet("failedUploads", new HashSet<>())) {
+            String[] d = Meta.decodeFailed(line);
+            if (d == null) continue;
+            Failed f = new Failed();
+            f.key = d[0]; f.name = d[1]; f.folder = d[2];
+            try { f.size = Long.parseLong(d[3]); } catch (Exception ignored) {}
+            f.reason = d[4];
+            try { f.timeSeconds = Long.parseLong(d[5]); } catch (Exception ignored) {}
+            f.mediaKey = d[6]; f.sourcePath = d[7];
+            out.add(f);
+        }
+        java.util.Collections.sort(out, (a, b) -> Long.compare(b.timeSeconds, a.timeSeconds));
+        return out;
+    }
+    public int failedCount() { return failedList().size(); }
+    /** Add or replace (same file failing again updates reason/time). */
+    public void recordFailed(String name, String folder, long size, String reason,
+                             String mediaKey, String sourcePath) {
+        String key = Meta.failedKey(mediaKey, name, folder);
+        Set<String> set = new HashSet<>(p.getStringSet("failedUploads", new HashSet<>()));
+        set.removeIf(line -> {
+            String[] d = Meta.decodeFailed(line);
+            return d != null && d[0].equals(key);
+        });
+        set.add(Meta.encodeFailed(name, folder, size, reason,
+                System.currentTimeMillis() / 1000, mediaKey, sourcePath));
+        p.edit().putStringSet("failedUploads", set).apply();
+    }
+    /** A file that later succeeds leaves the list. */
+    public void removeFailed(String mediaKey, String name, String folder) {
+        String key = Meta.failedKey(mediaKey, name, folder);
+        Set<String> set = new HashSet<>(p.getStringSet("failedUploads", new HashSet<>()));
+        boolean changed = set.removeIf(line -> {
+            String[] d = Meta.decodeFailed(line);
+            return d != null && d[0].equals(key);
+        });
+        if (changed) p.edit().putStringSet("failedUploads", set).apply();
+    }
+    /** Media keys auto scans must not silently re-queue today. */
+    public Set<String> failedMediaKeysBlockingScan(long nowMillis) {
+        Set<String> keys = new HashSet<>();
+        for (Failed f : failedList())
+            if (!f.mediaKey.isEmpty() && Meta.failedBlocksScan(f.timeSeconds, nowMillis))
+                keys.add(f.mediaKey);
+        return keys;
+    }
     public long lastAutoScan() { return p.getLong("lastAutoScan", 0); }
     public void setLastAutoScan(long v) { p.edit().putLong("lastAutoScan", v).apply(); }
     public void saveLastScan(int found, int folders, int newFiles, int queued, String error) {

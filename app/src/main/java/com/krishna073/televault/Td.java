@@ -34,6 +34,11 @@ public final class Td {
     public volatile long myUserId = 0;
     private boolean paramsSent = false;
     private boolean closed = false;
+    /** Live TDLib clients in this process. Two clients on one account
+     *  database can lock each other and stall uploads, so the periodic
+     *  BackupJob skips while the app itself is connected. */
+    private static int aliveClients = 0;
+    public static boolean anyAlive() { return aliveClients > 0; }
 
     public Td(Context ctx, Store store, int slot, Listener listener) {
         this.ctx = ctx.getApplicationContext();
@@ -44,6 +49,7 @@ public final class Td {
 
     public void start() {
         if (client != null) return;
+        aliveClients++;
         client = Client.create(object -> {
             if (object instanceof TdApi.Update) {
                 TdApi.Update u = (TdApi.Update) object;
@@ -57,6 +63,7 @@ public final class Td {
         if (client != null) {
             try { client.send(new TdApi.Close(), r -> {}); } catch (Exception ignored) {}
             client = null;
+            if (aliveClients > 0) aliveClients--;
         }
         ready = false;
     }

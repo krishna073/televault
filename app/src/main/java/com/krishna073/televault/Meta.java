@@ -132,6 +132,121 @@ public final class Meta {
         return cap;
     }
 
+    /** Queue cap for a NEW scan: today's remaining allowance minus files
+     *  already waiting in the upload queue. Without subtracting pending,
+     *  every extra scan stacked another allowance-worth on the queue
+     *  (108 "in progress" under a 50/day limit, 30 Dec 2026). */
+    public static int effectiveQueueCap(boolean limitOn, int countToday, int limit,
+                                        int maxItems, int alreadyPending) {
+        return Math.max(0, queueCap(limitOn, countToday, limit, maxItems)
+                - Math.max(0, alreadyPending));
+    }
+
+    /** Upload stall watchdog: warn after 60s without progress, move on
+     *  after 180s so one stuck file cannot block the queue forever. */
+    public static final long STALL_WARN_MS = 60_000L;
+    public static final long STALL_RETRY_MS = 180_000L;
+    public static final int MAX_STALL_RETRIES = 2;
+
+    /** 0 = progressing, 1 = waiting (show honest status), 2 = retry/skip. */
+    public static int stallState(long lastProgressAtMillis, long nowMillis) {
+        return stallState(lastProgressAtMillis, nowMillis, -1);
+    }
+
+    /** Per-file stall bound scaled by size: a small file (the Facebook
+     *  mp4 Krishna saw stuck at 0%) gets 90s, not minutes of silence. */
+    public static long stallRetryMs(long fileSize) {
+        if (fileSize >= 0 && fileSize <= 10L * 1024 * 1024) return 90_000L;
+        if (fileSize >= 0 && fileSize <= 100L * 1024 * 1024) return 150_000L;
+        return 240_000L;
+    }
+
+    public static int stallState(long lastProgressAtMillis, long nowMillis,
+                                 long fileSize) {
+        long idle = nowMillis - lastProgressAtMillis;
+        long retry = stallRetryMs(fileSize);
+        if (idle >= retry) return 2;
+        if (idle >= Math.min(STALL_WARN_MS, retry / 3)) return 1;
+        return 0;
+    }
+
+    /** Does a TDLib file update belong to the uploading job? Match by id,
+     *  by local path (TDLib may renumber the uploading file), or by an
+     *  actively-uploading remote file of exactly the same size. Missing
+     *  this match is how progress sits at 0% while the upload moves. */
+    public static boolean progressMatches(int fileId, int currentFileId,
+                                          String localPath, String currentPath,
+                                          boolean uploadingActive,
+                                          long remoteFileSize, long currentSize) {
+        if (currentFileId != 0 && fileId == currentFileId) return true;
+        if (localPath != null && !localPath.isEmpty()
+                && localPath.equals(currentPath)) return true;
+        return uploadingActive && currentSize > 0 && remoteFileSize == currentSize;
+    }
+
+    /** Middle-truncate a long file name for status lines:
+     *  "AQMtS5fCgu9a...long....mp4" stays one line, extension visible. */
+    public static String shortName(String name, int maxLen) {
+        if (name == null) return "";
+        if (maxLen < 8 || name.length() <= maxLen) return name;
+        int tail = Math.min(12, maxLen / 3);
+        int head = maxLen - tail - 1;
+        return name.substring(0, head) + "\u2026" + name.substring(name.length() - tail);
+    }
+
+    /** After a stall: 1 = retry after the queue, 2 = skip for next scan.
+     *  A skipped file is never marked done, so it is not lost. */
+    public static int stallAction(int stallRetriesSoFar) {
+        return stallRetriesSoFar >= MAX_STALL_RETRIES ? 2 : 1;
+    }
+
+    /** Copy-cache budget across ALL scans, not per scan: copies already on
+     *  disk (queued from an earlier scan) count against the cap. One file
+     *  larger than the cap may still queue alone so big videos can go. */
+    public static boolean copyFits(long existingBytes, long copiedThisScan,
+                                   long fileSize, long capBytes, int queuedThisScan) {
+        if (queuedThisScan == 0 && existingBytes == 0) return true;
+        return existingBytes + copiedThisScan + Math.max(0, fileSize) <= capBytes;
+    }
+
+    // ---- Needs attention (failed uploads, persistent) ----
+    /** Identity of a failed file: media key when known, else name+folder. */
+    public static String failedKey(String mediaKey, String name, String folder) {
+        if (mediaKey != null && !mediaKey.isEmpty()) return "m:" + mediaKey;
+        return "n:" + (name == null ? "" : name) + "|" + (folder == null ? "" : folder);
+    }
+
+    /** One persisted failed-upload record, tab-joined and URL-encoded so
+     *  any file name/folder survives: key, name, folder, size, reason,
+     *  timeSeconds, mediaKey, sourcePath. */
+    public static String encodeFailed(String name, String folder, long size,
+                                      String reason, long timeSeconds,
+                                      String mediaKey, String sourcePath) {
+        return enc(failedKey(mediaKey, name, folder)) + "\t" + enc(name == null ? "" : name)
+                + "\t" + enc(folder == null ? "" : folder) + "\t" + size
+                + "\t" + enc(reason == null ? "" : reason) + "\t" + timeSeconds
+                + "\t" + enc(mediaKey == null ? "" : mediaKey)
+                + "\t" + enc(sourcePath == null ? "" : sourcePath);
+    }
+
+    /** Returns {key,name,folder,size,reason,timeSeconds,mediaKey,sourcePath}
+     *  or null for a malformed line. */
+    public static String[] decodeFailed(String line) {
+        if (line == null) return null;
+        String[] p = line.split("\t", -1);
+        if (p.length < 8) return null;
+        return new String[]{dec(p[0]), dec(p[1]), dec(p[2]), p[3],
+                dec(p[4]), p[5], dec(p[6]), dec(p[7])};
+    }
+
+    /** Calm behaviour: a listed failure is not silently re-queued by auto
+     *  scans again the same Asia/Dhaka day (no loop); Retry all works any
+     *  time, and a later day's scan may try it again. */
+    public static boolean failedBlocksScan(long failedTimeSeconds, long nowMillis) {
+        if (failedTimeSeconds <= 0) return false;
+        return todayKey(failedTimeSeconds * 1000L).equals(todayKey(nowMillis));
+    }
+
     /** Camera files live in DCIM (Pixel: DCIM/Camera/); bucket name is the
      *  fallback for older Android versions without RELATIVE_PATH. */
     public static boolean isCameraFile(String relativePath, String bucketName) {
@@ -213,6 +328,63 @@ public final class Meta {
             return base + " — daily limit reached, resumes tomorrow.";
         if (newFiles > 0) return base + " — none queued, see Settings for the last scan.";
         return base + " — everything is already backed up.";
+    }
+
+    /** Card title for a folder: last path segment, Google Photos style.
+     *  "DCIM/Camera" -> "Camera", "WhatsApp/Media/WhatsApp Images" ->
+     *  "WhatsApp Images". The exact path is still shown small on the card. */
+    public static String folderDisplayName(String folder) {
+        if (folder == null) return "All files";
+        String f = folder.trim().replace('\\', '/');
+        while (f.endsWith("/")) f = f.substring(0, f.length() - 1);
+        if (f.isEmpty()) return "All files";
+        int slash = f.lastIndexOf('/');
+        String last = slash >= 0 ? f.substring(slash + 1).trim() : f;
+        return last.isEmpty() ? f : last;
+    }
+
+    /** "1 item" / "3,036 items" — backed-up count only; a per-folder phone
+     *  total is shown only when a scan actually stored one (it does not yet),
+     *  so the card never invents a denominator. */
+    public static String itemsLabel(int n) {
+        String grouped = java.text.NumberFormat.getNumberInstance(Locale.US)
+                .format(Math.max(0, n));
+        return grouped + (n == 1 ? " item" : " items");
+    }
+
+    /** Status badge on a folder cover. "✓ Safe" means files from this folder
+     *  are backed up in the vault; it does not claim the whole phone folder
+     *  is finished (that total is not stored). */
+    public static String folderBadge(boolean autoEnabled, int backedUp) {
+        if (!autoEnabled) return "OFF";
+        return backedUp > 0 ? "\u2713 Safe" : "ON";
+    }
+
+    /** Folder cards: most backed-up first (Camera before Telegram), then
+     *  display name, then exact path so equal names stay deterministic. */
+    public static int compareFolders(String a, int countA, String b, int countB) {
+        if (countA != countB) return Integer.compare(countB, countA);
+        int byName = folderDisplayName(a).compareToIgnoreCase(folderDisplayName(b));
+        if (byName != 0) return byName;
+        return String.valueOf(a).compareToIgnoreCase(String.valueOf(b));
+    }
+
+    /** Date-group key for the inside-folder grid, Asia/Dhaka day of the
+     *  date the index honestly stores (the backup/message date). */
+    public static String dateGroupKey(long epochSeconds) {
+        return epochSeconds <= 0 ? "earlier" : todayKey(epochSeconds * 1000L);
+    }
+
+    /** "Today" / "Yesterday" / "28 Dec 2026" for a grid section header. */
+    public static String dateGroupLabel(long epochSeconds, long nowMillis) {
+        if (epochSeconds <= 0) return "Earlier";
+        String key = dateGroupKey(epochSeconds);
+        if (key.equals(todayKey(nowMillis))) return "Today";
+        if (key.equals(todayKey(nowMillis - 86400_000L))) return "Yesterday";
+        java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat(
+                "d MMM yyyy", Locale.US);
+        fmt.setTimeZone(java.util.TimeZone.getTimeZone("Asia/Dhaka"));
+        return fmt.format(new java.util.Date(epochSeconds * 1000L));
     }
 
     /** Seconds from a FLOOD_WAIT_n error, or -1 if not a flood wait. */

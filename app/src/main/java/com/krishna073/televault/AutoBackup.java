@@ -82,6 +82,7 @@ public final class AutoBackup {
         public int newFiles;       // not backed up yet (before caps)
         public int queued;         // copied + queued this scan
         public int alreadyDone;    // skipped: uploaded before (mediaDone)
+        public int alreadyQueued;  // skipped: already waiting in the queue
         public int alreadyInVault; // skipped: same name+size already in channel
         public int tooBig;         // skipped: over 2 GB (not marked done)
         public int copyFailed;     // could not copy to cache
@@ -90,6 +91,8 @@ public final class AutoBackup {
         public boolean dailyLimitReached;
 
         public String message() {
+            if (queued == 0 && alreadyQueued > 0 && error.isEmpty())
+                return alreadyQueued + " file(s) already in the upload queue.";
             return Meta.scanMessage(found, folders, newFiles, queued, error,
                     partialPermission, dailyLimitReached);
         }
@@ -107,8 +110,15 @@ public final class AutoBackup {
         ScanResult r = new ScanResult();
         r.partialPermission = permissionState(ctx) == 1;
         r.dailyLimitReached = store.dailyLimitReached();
-        int cap = Meta.queueCap(store.dailyLimitOn(), store.todayCount(),
-                store.dailyLimit(), maxItems);
+        // Subtract files already waiting: repeated scans must not stack
+        // another allowance-worth onto the queue (108 in progress bug).
+        int cap = Meta.effectiveQueueCap(store.dailyLimitOn(), store.todayCount(),
+                store.dailyLimit(), maxItems, uploader.pending());
+        java.util.Set<String> pendingKeys = uploader.pendingMediaKeys();
+        // Needs-attention files: no silent re-queue loop the same day;
+        // Retry all, or a later day's scan, tries them again.
+        java.util.Set<String> failedToday =
+                store.failedMediaKeysBlockingScan(System.currentTimeMillis());
 
         Set<String> done = store.mediaDone();
         Set<String> index = store.indexKeys();
@@ -126,14 +136,18 @@ public final class AutoBackup {
         File dir = new File(ctx.getCacheDir(), "autobackup");
         dir.mkdirs();
         // Stale copies from an earlier scan are just copies (originals are in
-        // DCIM); clear them when nothing is uploading so cache cannot balloon.
-        if (uploader.pending() == 0) clearDir(dir);
+        // DCIM); clear them only when NO queue (app or job) holds copies —
+        // clearing under a live queue deletes files mid-upload.
+        if (uploader.pending() == 0 && !Uploader.isOtherRunning(uploader)) clearDir(dir);
+        long existingBytes = dirSize(dir);
 
         long copiedBytes = 0;
         for (Media m : found) {
             if (!Meta.folderAutoEnabled(disabled, m.folder)) { r.folderOff++; continue; }
             String key = Meta.mediaKey(m.id, m.size, m.dateAdded);
             if (done.contains(key)) { r.alreadyDone++; continue; }
+            if (pendingKeys.contains(key)) { r.alreadyQueued++; continue; }
+            if (failedToday.contains(key)) { r.alreadyQueued++; continue; }
             if (index.contains(Meta.dedupeKey(m.name, m.size))) {
                 done.add(key); // already in the vault under this name+size
                 r.alreadyInVault++;
@@ -142,7 +156,8 @@ public final class AutoBackup {
             if (Meta.tooBig(m.size)) { r.tooBig++; continue; } // not marked done
             r.newFiles++;
             if (r.queued >= cap) continue; // count the rest, copy nothing more
-            if (r.queued > 0 && copiedBytes + Math.max(0, m.size) > COPY_CACHE_CAP_BYTES)
+            if (!Meta.copyFits(existingBytes, copiedBytes, m.size,
+                    COPY_CACHE_CAP_BYTES, r.queued))
                 continue; // next scan (after these upload) takes the rest
             String[] hashOut = new String[1];
             String[] errOut = new String[1];
@@ -168,6 +183,13 @@ public final class AutoBackup {
         store.setLastAutoScan(System.currentTimeMillis() / 1000);
         store.saveLastScan(r.found, r.folders, r.newFiles, r.queued, r.error);
         return r;
+    }
+
+    private static long dirSize(File dir) {
+        long total = 0;
+        File[] files = dir.listFiles();
+        if (files != null) for (File f : files) if (f.isFile()) total += f.length();
+        return total;
     }
 
     private static void clearDir(File dir) {
@@ -229,7 +251,10 @@ public final class AutoBackup {
 
     private static File copyToCache(Context ctx, Media m, File dir,
                                     String[] hashOut, String[] errOut) {
-        File out = new File(dir, m.id + "-" + new File(m.name).getName());
+        // Unique copy name per queueing: re-copying the same phone file
+        // must never overwrite a copy that is queued or uploading.
+        File out = new File(dir, m.id + "-" + System.nanoTime()
+                + "-" + new File(m.name).getName());
         try (InputStream in = ctx.getContentResolver().openInputStream(m.uri);
              FileOutputStream fos = new FileOutputStream(out)) {
             if (in == null) { errOut[0] = "file could not be opened"; return null; }

@@ -17,6 +17,7 @@ public final class Uploader {
         public String hash;         // SHA-256 hex if computed during copy
         public long sourceId;       // MediaStore id if any
         public String sourcePath;   // source uri/path if known
+        public int stallRetries;    // times the watchdog moved past this job
         public Job(File file, String name, String folder) {
             this.file = file; this.name = name; this.folder = folder;
         }
@@ -41,6 +42,24 @@ public final class Uploader {
     private int total = 0, ok = 0, failed = 0;
     private boolean cancelled = false;
     public boolean running = false;
+    // Stall watchdog state for the current job.
+    private long lastProgressAt = 0;
+    private String currentFailReason = "";
+    private long lastUploaded = 0;
+    private int generation = 0; // invalidates late callbacks after a stall retry
+    private final Runnable watchdog = this::checkStall;
+
+    // One upload queue at a time in this process: the periodic BackupJob
+    // and the in-app uploader must never run side by side (two TDLib
+    // clients on one database, duplicate queueing, copy-cache clashes).
+    private static Uploader activeUploader = null;
+    public static boolean isOtherRunning(Uploader me) {
+        return activeUploader != null && activeUploader != me
+                && activeUploader.running;
+    }
+    public static boolean isAnyRunning() {
+        return activeUploader != null && activeUploader.running;
+    }
 
     public Uploader(android.content.Context ctx, Td td, Store store, Listener listener) {
         this.ctx = ctx.getApplicationContext();
@@ -50,8 +69,18 @@ public final class Uploader {
     public void add(Job j) { queue.add(j); total++; }
     public int pending() { return queue.size() + (current != null ? 1 : 0); }
 
+    /** Media keys already queued/uploading, so a fresh scan never queues
+     *  the same phone file twice while it waits its turn. */
+    public java.util.Set<String> pendingMediaKeys() {
+        java.util.Set<String> keys = new java.util.HashSet<>();
+        if (current != null && current.mediaKey != null) keys.add(current.mediaKey);
+        for (Job j : queue) if (j.mediaKey != null) keys.add(j.mediaKey);
+        return keys;
+    }
+
     public void start() {
         if (running && !pausedDailyLimit) return;
+        activeUploader = this;
         running = true;
         cancelled = false;
         pausedDailyLimit = false;
@@ -61,6 +90,7 @@ public final class Uploader {
     public void cancel() {
         cancelled = true;
         pausedDailyLimit = false;
+        generation++;
         handler.removeCallbacksAndMessages(null);
         queue.clear();
         if (current != null && currentMessageId != 0) {
@@ -84,17 +114,33 @@ public final class Uploader {
         current = queue.poll();
         if (current == null) { finish(); return; }
         currentMessageId = 0; currentFileId = 0;
-        if (current.file == null || !current.file.exists()) { failed++; cleanup(current); next(); return; }
-        if (Meta.tooBig(current.file.length())) {
+        if (current.file == null || !current.file.exists()) {
             failed++;
-            listener.onProgress(current.name + " is over the 2 GB limit and was skipped.", 0, ok + failed, total);
+            store.recordFailed(current.name, current.folder, 0,
+                    "File could not be read", current.mediaKey, current.sourcePath);
             cleanup(current); next(); return;
         }
-        listener.onProgress("Uploading " + current.name + " …", 0, ok + failed, total);
+        if (Meta.tooBig(current.file.length())) {
+            failed++;
+            store.recordFailed(current.name, current.folder, current.file.length(),
+                    "Over the 2 GB limit", current.mediaKey, current.sourcePath);
+            listener.onProgress(Meta.shortName(current.name, 42) + " is over the 2 GB limit and was skipped.", 0, ok + failed, total);
+            cleanup(current); next(); return;
+        }
+        listener.onProgress("Uploading " + Meta.shortName(current.name, 42)
+                + " (" + Meta.humanSize(current.file.length()) + ") …",
+                0, ok + failed, total);
+        lastProgressAt = System.currentTimeMillis();
+        lastUploaded = 0;
+        final int gen = ++generation;
+        final Job job = current;
+        handler.removeCallbacks(watchdog);
+        handler.postDelayed(watchdog, 15_000);
         TdApi.InputMessageDocument doc = new TdApi.InputMessageDocument(
                 new TdApi.InputDocument(new TdApi.InputFileLocal(current.file.getAbsolutePath()), null, false),
                 new TdApi.FormattedText(Meta.makeCaption(current.folder, current.name, current.hash, current.sourceId), new TdApi.TextEntity[0]));
         td.send(new TdApi.SendMessage(td.chatId, null, null, null, null, doc), r -> {
+            if (gen != generation || current != job) return; // stale after stall retry
             if (r instanceof TdApi.Message) {
                 TdApi.Message m = (TdApi.Message) r;
                 currentMessageId = m.id;
@@ -105,8 +151,9 @@ public final class Uploader {
                 int wait = Meta.floodWaitSeconds(((TdApi.Error) r).message);
                 if (wait > 0) pauseForFlood(wait);
                 else {
-                    listener.onProgress("Could not upload " + current.name + ": "
-                            + Meta.friendlyError(((TdApi.Error) r).message), 0, ok + failed, total);
+                    currentFailReason = Meta.friendlyError(((TdApi.Error) r).message);
+                    listener.onProgress("Could not upload " + Meta.shortName(current.name, 42) + ": "
+                            + currentFailReason, 0, ok + failed, total);
                     finishCurrent(false, false);
                 }
             }
@@ -129,24 +176,121 @@ public final class Uploader {
                 int wait = Meta.floodWaitSeconds(s.error == null ? "" : s.error.message);
                 if (wait > 0) pauseForFlood(wait);
                 else {
-                    listener.onProgress("Upload failed for " + current.name + ": "
-                            + Meta.friendlyError(s.error == null ? "" : s.error.message), 0, ok + failed, total);
+                    currentFailReason = Meta.friendlyError(
+                            s.error == null ? "" : s.error.message);
+                    listener.onProgress("Upload failed for " + Meta.shortName(current.name, 42) + ": "
+                            + currentFailReason, 0, ok + failed, total);
                     finishCurrent(false, false);
                 }
             }
         } else if (u instanceof TdApi.UpdateFile) {
             TdApi.File f = ((TdApi.UpdateFile) u).file;
-            if (f.id == currentFileId && f.remote != null && current.file != null) {
+            // Match by file id, local path, or active same-size upload —
+            // otherwise progress sits at 0% while the upload moves.
+            boolean mine = current.file != null && Meta.progressMatches(
+                    f.id, currentFileId,
+                    f.local == null ? null : f.local.path,
+                    current.file.getAbsolutePath(),
+                    f.remote != null && f.remote.isUploadingActive,
+                    Td.sizeOf(f), current.file.length());
+            if (mine && f.remote != null && current.file != null) {
+                currentFileId = f.id;
                 long size = current.file.length();
+                if (f.remote.uploadedSize > lastUploaded) {
+                    lastUploaded = f.remote.uploadedSize;
+                    lastProgressAt = System.currentTimeMillis();
+                }
                 int pct = size > 0 ? (int) Math.min(99, f.remote.uploadedSize * 100 / size) : 0;
-                listener.onProgress("Uploading " + current.name + " — " + pct + "% ("
+                listener.onProgress("Uploading " + Meta.shortName(current.name, 42) + " — " + pct + "% ("
                         + Meta.humanSize(f.remote.uploadedSize) + " of " + Meta.humanSize(size) + ")",
                         pct, ok + failed, total);
             }
         }
     }
 
+    /** Every 15s while a job is sending: honest waiting status after 60s
+     *  without progress, bounded retry/skip after 180s. */
+    private void checkStall() {
+        if (!running || current == null || cancelled) return;
+        // Actively poll TDLib for progress: if UpdateFile events were
+        // missed or matched to another id, this still moves the %.
+        if (currentFileId != 0) {
+            final Job job = current;
+            td.send(new TdApi.GetFile(currentFileId), r -> {
+                if (current != job || !(r instanceof TdApi.File)) return;
+                TdApi.File f = (TdApi.File) r;
+                if (f.remote != null && f.remote.uploadedSize > lastUploaded) {
+                    lastUploaded = f.remote.uploadedSize;
+                    lastProgressAt = System.currentTimeMillis();
+                    long size = job.file == null ? 0 : job.file.length();
+                    int pct = size > 0
+                            ? (int) Math.min(99, lastUploaded * 100 / size) : 0;
+                    listener.onProgress("Uploading " + Meta.shortName(job.name, 42)
+                            + " — " + pct + "% (" + Meta.humanSize(lastUploaded)
+                            + " of " + Meta.humanSize(size) + ")",
+                            pct, ok + failed, total);
+                }
+            });
+        }
+        long now = System.currentTimeMillis();
+        long size0 = current.file == null ? -1 : current.file.length();
+        int state = Meta.stallState(lastProgressAt, now, size0);
+        if (state == 2) { stallRetry(); return; }
+        if (state == 1) {
+            long size = current.file == null ? 0 : current.file.length();
+            int pct = size > 0 ? (int) Math.min(99, lastUploaded * 100 / size) : 0;
+            listener.onProgress("Waiting for Telegram… "
+                    + Meta.shortName(current.name, 42)
+                    + " (" + Meta.humanSize(size) + ") — " + pct
+                    + "%, no progress for " + ((now - lastProgressAt) / 1000)
+                    + "s. Will retry automatically.",
+                    pct, ok + failed, total);
+        }
+        handler.postDelayed(watchdog, 15_000);
+    }
+
+    private void stallRetry() {
+        Job job = current;
+        if (job == null) return;
+        generation++; // late callbacks for this attempt are now stale
+        handler.removeCallbacks(watchdog);
+        if (currentMessageId != 0) {
+            // Remove the stuck pending message so a retry cannot duplicate it.
+            td.send(new TdApi.DeleteMessages(td.chatId,
+                    new long[]{currentMessageId}, true), r -> {});
+        }
+        current = null;
+        currentMessageId = 0; currentFileId = 0;
+        job.stallRetries++;
+        if (Meta.stallAction(job.stallRetries - 1) == 2) {
+            failed++;
+            listener.onProgress("Skipped " + Meta.shortName(job.name, 42)
+                    + " — no upload progress after retries. "
+                    + "It will be tried again on the next backup.",
+                    0, ok + failed, total);
+            store.recordFailed(job.name, job.folder,
+                    job.file == null ? 0 : job.file.length(),
+                    "Upload stalled \u2014 skipped for now",
+                    job.mediaKey, job.sourcePath);
+            cleanup(job); // copy deleted; not marked done, listed for retry
+        } else {
+            queue.add(job); // retry after the rest of the queue
+            listener.onProgress("No progress on " + Meta.shortName(job.name, 42)
+                    + " — moving to the next file, will retry this one after.",
+                    0, ok + failed, total);
+        }
+        if (!cancelled) handler.postDelayed(this::next, 1500);
+    }
+
     private void pauseForFlood(int waitSeconds) {
+        generation++;
+        handler.removeCallbacks(watchdog);
+        if (currentMessageId != 0) {
+            // Delete the failed/pending message so the retry cannot
+            // duplicate it in the channel.
+            td.send(new TdApi.DeleteMessages(td.chatId,
+                    new long[]{currentMessageId}, true), r -> {});
+        }
         Job retry = current;
         current = null;
         currentMessageId = 0; currentFileId = 0;
@@ -158,11 +302,13 @@ public final class Uploader {
     }
 
     private void finishCurrent(boolean success, boolean wasCancel) {
+        handler.removeCallbacks(watchdog);
         if (current == null) { if (wasCancel) finish(); return; }
         Job done = current;
         current = null;
         if (success) {
             ok++;
+            store.removeFailed(done.mediaKey, done.name, done.folder);
             store.recordUpload();
             java.util.Set<String> idx = store.indexKeys();
             idx.add(Meta.dedupeKey(done.name, done.file == null ? 0 : done.file.length()));
@@ -190,7 +336,12 @@ public final class Uploader {
             }
         } else if (!wasCancel) {
             failed++;
+            store.recordFailed(done.name, done.folder,
+                    done.file == null ? 0 : done.file.length(),
+                    currentFailReason.isEmpty() ? "Upload failed" : currentFailReason,
+                    done.mediaKey, done.sourcePath);
         }
+        currentFailReason = "";
         cleanup(done);
         if (wasCancel || cancelled) finish();
         else if (queue.isEmpty()) next();
@@ -204,6 +355,8 @@ public final class Uploader {
     private void finish() {
         if (!running) return;
         running = false;
+        if (activeUploader == this) activeUploader = null;
+        handler.removeCallbacks(watchdog);
         current = null;
         listener.onFinished(ok, failed, cancelled);
         total = 0; ok = 0; failed = 0;

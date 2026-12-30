@@ -64,12 +64,18 @@ public final class MainActivity extends Activity {
     Uploader uploader;
     LinearLayout content;
     LinearLayout navBar;
+    ScrollView scrollView;
+    /** Inside-folder grid renders in pages so a 3,000-file folder stays
+     *  smooth; thumbnails load only for the page actually shown. */
+    static final int FOLDER_GRID_PAGE = 160;
+    int folderGridShown = FOLDER_GRID_PAGE;
     String screen = "connecting"; // setup|phone|code|password|connecting|problem|home|gallery|preview|fullscreen|folders|settings
     String statusMsg = "";
     String problemMsg = "";
     String passwordHint = "";
     List<Td.Item> items = new ArrayList<>();
     boolean scanning = false;
+    boolean backupScanning = false; // one auto-backup scan at a time
     String galleryFolder = null; // null = all
     String galleryKind = null; // null | photo | video
     final Map<Integer, List<ImageView>> thumbViews = new HashMap<>();
@@ -87,7 +93,7 @@ public final class MainActivity extends Activity {
             String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (v != null && !v.isEmpty()) return v;
         } catch (Exception ignored) {}
-        return "1.0.3";
+        return "1.0.4";
     }
     long appVersionCode() {
         try {
@@ -97,6 +103,8 @@ public final class MainActivity extends Activity {
     }
     int uploadPercent = -1;
     String uploadText = "";
+    long lastProgressRenderAt = 0;
+    int lastProgressPercent = -2;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -138,6 +146,7 @@ public final class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
         ScrollView scroll = new ScrollView(this);
+        scrollView = scroll;
         scroll.setFillViewport(true);
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
@@ -272,7 +281,8 @@ public final class MainActivity extends Activity {
         navBar.removeAllViews();
         boolean show = screen.equals("home") || screen.equals("gallery")
                 || screen.equals("folders") || screen.equals("foldergrid")
-                || screen.equals("choosefolders") || screen.equals("settings");
+                || screen.equals("choosefolders") || screen.equals("settings")
+                || screen.equals("needsattention");
         navBar.setVisibility(show ? View.VISIBLE : View.GONE);
         if (!show) return;
         String[][] tabs = {{"home", "Home"}, {"gallery", "Gallery"},
@@ -305,6 +315,7 @@ public final class MainActivity extends Activity {
             case "folders": renderFolders(); break;
             case "foldergrid": renderFolderGrid(); break;
             case "choosefolders": renderChooseFolders(); break;
+            case "needsattention": renderNeedsAttention(); break;
             case "settings": renderSettings(); break;
             case "home": renderHome(); break;
             default: renderConnecting(); break;
@@ -358,7 +369,17 @@ public final class MainActivity extends Activity {
         uploader = new Uploader(this, td, store, new Uploader.Listener() {
             @Override public void onProgress(String text, int percent, int done, int total) {
                 uploadText = text; uploadPercent = percent;
-                if (screen.equals("home")) render();
+                // Throttle full Home re-renders: progress updates can fire
+                // many times a second and rebuilding the screen each time
+                // makes the app feel stuck.
+                long now = System.currentTimeMillis();
+                if (screen.equals("home")
+                        && (now - lastProgressRenderAt >= 1000
+                        || percent != lastProgressPercent)) {
+                    lastProgressRenderAt = now;
+                    lastProgressPercent = percent;
+                    render();
+                }
             }
             @Override public void onFinished(int ok, int failed, boolean cancelled) {
                 uploadPercent = -1;
@@ -549,6 +570,8 @@ public final class MainActivity extends Activity {
         if (!uploadText.isEmpty()) {
             TextView ut = tv(uploadText, 12, SKY, false);
             ut.setPadding(0, dp(12), 0, 0);
+            ut.setMaxLines(2);
+            ut.setEllipsize(android.text.TextUtils.TruncateAt.END);
             hero.addView(ut);
         }
         if (uploader != null && uploader.running) {
@@ -575,13 +598,18 @@ public final class MainActivity extends Activity {
         View gap2 = new View(this); gap2.setLayoutParams(new LinearLayout.LayoutParams(dp(11), 1));
         grid2.addView(gap2);
         int pending = uploader == null ? 0 : uploader.pending();
-        String uploadSub = store.dailyLimitReached()
+        int failedN = store.failedCount();
+        String uploadSub = failedN > 0
+                ? failedN + (failedN == 1 ? " file needs" : " files need") + " attention"
+                : store.dailyLimitReached()
                 ? "Daily limit reached — resumes tomorrow"
-                : pending > 0 ? pending + " in progress"
+                : pending > 0 ? pending + " queued · Today: " + store.todayCount()
+                        + (store.dailyLimitOn() ? " / " + store.dailyLimit() : "")
                 : store.dailyLimitOn()
                         ? "Today: " + store.todayCount() + " / " + store.dailyLimit()
                         : "Today: " + store.todayCount() + " uploaded";
-        grid2.addView(statCard("↥", 0xFF3A2B12, 0xFFFFC65C, "Uploads", uploadSub, "home"),
+        grid2.addView(statCard("↥", 0xFF3A2B12, 0xFFFFC65C, "Uploads", uploadSub,
+                failedN > 0 ? "needsattention" : "home"),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         add(grid2);
 
@@ -610,7 +638,10 @@ public final class MainActivity extends Activity {
         TextView t = tv(title, 15, TEXT, true);
         t.setPadding(0, dp(10), 0, 0);
         c.addView(t);
-        c.addView(tv(sub, 12, MUTED, false));
+        TextView s = tv(sub, 12, MUTED, false);
+        s.setSingleLine(true);
+        s.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        c.addView(s);
         c.setOnClickListener(v -> { screen = goTo; render(); });
         return c;
     }
@@ -755,6 +786,13 @@ public final class MainActivity extends Activity {
      */
     void requestPreviewImage(int fileId, ImageView view, int maxDim) {
         if (fileId == 0) return;
+        // Known cache path first: avoids listing the whole preview-cache
+        // directory for every grid cell in a large folder.
+        String known = thumbPaths.get(fileId);
+        if (known != null && new File(known).exists()) {
+            Bitmap bmp = decodeSampled(known, maxDim);
+            if (bmp != null) { view.setImageBitmap(bmp); return; }
+        }
         File cached = PreviewCache.find(PreviewCache.dir(this), fileId);
         if (cached != null) {
             thumbPaths.put(fileId, cached.getAbsolutePath());
@@ -981,6 +1019,7 @@ public final class MainActivity extends Activity {
         else if (screen.equals("foldergrid") || screen.equals("choosefolders")) {
             screen = "folders"; render();
         }
+        else if (screen.equals("needsattention")) { screen = "home"; render(); }
         else super.onBackPressed();
     }
 
@@ -1334,47 +1373,176 @@ public final class MainActivity extends Activity {
     }
 
     // ---------- folders ----------
+    /** Rounded-corner clip so cover/grid bitmaps match the card radius. */
+    void roundClip(View v, final int radiusDp) {
+        v.setClipToOutline(true);
+        v.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override public void getOutline(View view, android.graphics.Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(radiusDp));
+            }
+        });
+    }
+
+    /** Preview-cache entries by TDLib file id, listed once per screen.
+     *  Folder covers come ONLY from here — opening Folders downloads
+     *  nothing, and originals are never fetched for a cover. */
+    Map<Integer, File> cachedPreviewFiles() {
+        Map<Integer, File> map = new HashMap<>();
+        File[] files = PreviewCache.dir(this).listFiles();
+        if (files == null) return map;
+        for (File f : files) {
+            String name = f.getName();
+            if (!f.isFile() || !name.startsWith("preview-")) continue;
+            int dot = name.lastIndexOf('.');
+            if (dot <= 8) continue;
+            try {
+                map.put(Integer.parseInt(name.substring(8, dot)), f);
+            } catch (Exception ignored) {}
+        }
+        return map;
+    }
+
+    /** Newest backed-up file in the folder whose thumbnail is already in
+     *  the preview cache, or null (placeholder cover, no download). */
+    File folderCoverFile(String folder, Map<Integer, File> cached) {
+        Td.Item best = null;
+        for (Td.Item it : items) {
+            if (!folder.equals(it.folder)) continue;
+            if (it.thumbFileId == 0 || it.thumbFileId == it.fileId) continue;
+            if (!cached.containsKey(it.thumbFileId)) continue;
+            if (best == null || it.date > best.date
+                    || (it.date == best.date && it.messageId > best.messageId)) best = it;
+        }
+        return best == null ? null : cached.get(best.thumbFileId);
+    }
+
+    /** ImageView that clips its bitmap to rounded corners while drawing,
+     *  so covers/grid thumbnails match the card radius even when
+     *  CENTER_CROP would crop baked-in rounded corners away. */
+    static final class RoundedImageView extends ImageView {
+        private final float radiusPx;
+        RoundedImageView(android.content.Context ctx, float radiusPx) {
+            super(ctx);
+            this.radiusPx = radiusPx;
+        }
+        @Override protected void onDraw(android.graphics.Canvas canvas) {
+            android.graphics.Path path = new android.graphics.Path();
+            path.addRoundRect(new android.graphics.RectF(0, 0,
+                    getWidth(), getHeight()), radiusPx, radiusPx,
+                    android.graphics.Path.Direction.CW);
+            canvas.save();
+            canvas.clipPath(path);
+            super.onDraw(canvas);
+            canvas.restore();
+        }
+    }
+
+    TextView coverBadge(String text) {
+        int color = text.startsWith("\u2713") ? 0xFF2ED3A6
+                : text.equals("OFF") ? MUTED : SKY;
+        TextView badge = tv(text, 10, color, true);
+        badge.setPadding(dp(8), dp(3), dp(8), dp(3));
+        badge.setBackground(cardBg(0xB3000000, 0, 99));
+        return badge;
+    }
+
+    /** One Google Photos Collections-style folder card. */
+    LinearLayout folderCard(final String folder, int count, long bytes, File cover) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        FrameLayout coverBox = new FrameLayout(this);
+        int[] palette = {0xFF173A52, 0xFF12352B, 0xFF2A1E3F, 0xFF3A2418, 0xFF1E2A4A};
+        coverBox.setBackground(cardBg(
+                palette[Math.abs(folder.hashCode()) % palette.length], BORDER, 18));
+        roundClip(coverBox, 18);
+        Bitmap bmp = cover == null ? null : decodeSampled(cover.getAbsolutePath(), 520);
+        if (bmp != null) {
+            ImageView img = new RoundedImageView(this, dp(18));
+            img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            img.setImageBitmap(bmp);
+            coverBox.addView(img, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        } else {
+            // Nothing cached yet: dark placeholder with the folder initial.
+            TextView initial = tv(initials(Meta.folderDisplayName(folder)), 34, 0xFF5E7A99, true);
+            initial.setGravity(Gravity.CENTER);
+            coverBox.addView(initial, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        TextView badge = coverBadge(Meta.folderBadge(store.folderAutoEnabled(folder), count));
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.gravity = Gravity.TOP | Gravity.END;
+        blp.setMargins(0, dp(8), dp(8), 0);
+        coverBox.addView(badge, blp);
+        col.addView(coverBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(118)));
+        TextView name = tv(Meta.folderDisplayName(folder), 14, TEXT, true);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        name.setPadding(0, dp(8), 0, 0);
+        col.addView(name);
+        col.addView(tv(Meta.itemsLabel(count)
+                + (bytes > 0 ? " \u00b7 " + Meta.humanSize(bytes) : ""), 12, MUTED, false));
+        if (!folder.equals(Meta.folderDisplayName(folder))) {
+            TextView path = tv(folder, 11, 0xFF6E7E96, false);
+            path.setSingleLine(true);
+            path.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            col.addView(path);
+        }
+        col.setOnClickListener(v -> {
+            galleryFolder = folder; galleryKind = null;
+            folderGridShown = FOLDER_GRID_PAGE;
+            screen = "foldergrid"; render();
+            if (scrollView != null) scrollView.post(() -> scrollView.scrollTo(0, 0));
+        });
+        return col;
+    }
+
     void renderFolders() {
         header(); space(16);
         add(tv("Folders", 24, TEXT, true)); space(6);
-        add(tv("Phone folders keep their exact names, like TeraBox. "
+        add(tv("On this device \u2014 exact phone folder names, like TeraBox. "
                 + "Tap a folder to see its files.", 12, MUTED, false));
         space(14);
-        Map<String, Integer> counts = new HashMap<>();
+        final Map<String, Integer> counts = new HashMap<>();
         Map<String, Long> sizes = new HashMap<>();
         for (Td.Item it : items) {
             counts.put(it.folder, counts.containsKey(it.folder) ? counts.get(it.folder) + 1 : 1);
             sizes.put(it.folder, (sizes.containsKey(it.folder) ? sizes.get(it.folder) : 0L)
                     + Math.max(0, it.size));
         }
-        for (String folder : allFolderNames()) {
-            final String f = folder;
-            LinearLayout r = row();
-            r.setBackground(cardBg(0xFF10151F, BORDER, 20));
-            r.setPadding(dp(16), dp(14), dp(16), dp(14));
-            TextView icon = tv("\u25a3", 17, 0xFF55E0B0, true);
-            icon.setGravity(Gravity.CENTER);
-            icon.setBackground(cardBg(0xFF12352B, 0, 13));
-            icon.setLayoutParams(new LinearLayout.LayoutParams(dp(42), dp(42)));
-            r.addView(icon);
-            LinearLayout texts = new LinearLayout(this);
-            texts.setOrientation(LinearLayout.VERTICAL);
-            texts.setPadding(dp(12), 0, 0, 0);
-            TextView fname = tv(folder, 15, TEXT, true);
-            fname.setSingleLine(true);
-            fname.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-            texts.addView(fname);
-            int n = counts.containsKey(folder) ? counts.get(folder) : 0;
-            long bytes = sizes.containsKey(folder) ? sizes.get(folder) : 0L;
-            texts.addView(tv(n + " files" + (bytes > 0 ? " \u00b7 " + Meta.humanSize(bytes) : "")
-                    + (store.folderAutoEnabled(folder) ? "" : " \u00b7 auto backup off"),
-                    12, MUTED, false));
-            r.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            r.addView(tv("\u203a", 20, MUTED, true));
-            r.setOnClickListener(v -> {
-                galleryFolder = f; galleryKind = null; screen = "foldergrid"; render();
-            });
-            add(r); fullWidth(r, 0); space(10);
+        List<String> folders = allFolderNames();
+        // Legacy empty defaults would duplicate real phone-folder cards
+        // ("Camera" next to DCIM/Camera, empty "All files"): hide those
+        // two only while they hold nothing. Upload target is unaffected.
+        folders.removeIf(f -> !counts.containsKey(f)
+                && (f.equals("All files")
+                || (f.equals("Camera") && folders.contains("DCIM/Camera"))));
+        java.util.Collections.sort(folders, (a, b) -> Meta.compareFolders(a,
+                counts.containsKey(a) ? counts.get(a) : 0,
+                b, counts.containsKey(b) ? counts.get(b) : 0));
+        Map<Integer, File> cached = cachedPreviewFiles();
+        for (int i = 0; i < folders.size(); i += 2) {
+            LinearLayout gridRow = row();
+            gridRow.setGravity(Gravity.TOP);
+            for (int j = i; j < Math.min(i + 2, folders.size()); j++) {
+                String folder = folders.get(j);
+                int n = counts.containsKey(folder) ? counts.get(folder) : 0;
+                long bytes = sizes.containsKey(folder) ? sizes.get(folder) : 0L;
+                LinearLayout card = folderCard(folder, n, bytes,
+                        folderCoverFile(folder, cached));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (j % 2 == 0) lp.rightMargin = dp(12);
+                gridRow.addView(card, lp);
+            }
+            if (i + 1 >= folders.size()) {
+                View spacer = new View(this);
+                gridRow.addView(spacer, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            }
+            add(gridRow); fullWidth(gridRow, 0); space(16);
         }
         Button choose = primaryButton("Choose folders for auto backup");
         add(choose); fullWidth(choose, 6);
@@ -1401,25 +1569,33 @@ public final class MainActivity extends Activity {
         upload.setOnClickListener(v -> pickFiles());
     }
 
-    /** Inside one folder: 3-column thumbnail grid, dark premium. */
+    /** Inside one folder: date-grouped 4-column thumbnail grid, dark
+     *  premium. Grouped by the backup date the index stores. Rendered in
+     *  pages (FOLDER_GRID_PAGE) so thousands of files stay smooth;
+     *  thumbnails load only for the shown page, originals never. */
     void renderFolderGrid() {
         header(); space(14);
         TextView back = tv("\u2039  Folders", 14, SKY, true);
         back.setOnClickListener(v -> { screen = "folders"; render(); });
         add(back); space(10);
         String folder = galleryFolder == null ? "All files" : galleryFolder;
-        TextView title = tv(folder, 22, TEXT, true);
+        TextView title = tv(Meta.folderDisplayName(folder), 22, TEXT, true);
         title.setSingleLine(true);
-        title.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         add(title); space(6);
         List<Td.Item> inFolder = new ArrayList<>();
         long bytes = 0;
         for (Td.Item it : items) if (folder.equals(it.folder)) {
             inFolder.add(it); bytes += Math.max(0, it.size);
         }
-        add(tv(inFolder.size() + " files"
+        java.util.Collections.sort(inFolder, (a, b) -> a.date != b.date
+                ? Integer.compare(b.date, a.date)
+                : Long.compare(b.messageId, a.messageId));
+        String sub = (folder.equals(Meta.folderDisplayName(folder)) ? "" : folder + " \u00b7 ")
+                + Meta.itemsLabel(inFolder.size())
                 + (bytes > 0 ? " \u00b7 " + Meta.humanSize(bytes) : "")
-                + " \u00b7 tap a file to preview it", 12, MUTED, false));
+                + " \u00b7 tap a file to preview it";
+        add(tv(sub, 12, MUTED, false));
         space(14);
         if (inFolder.isEmpty()) {
             LinearLayout c = card();
@@ -1428,48 +1604,70 @@ public final class MainActivity extends Activity {
             add(c); fullWidth(c, 0);
             return;
         }
-        int cell = (getResources().getDisplayMetrics().widthPixels - dp(36) - dp(16)) / 3;
-        for (int i = 0; i < inFolder.size(); i += 3) {
-            LinearLayout gridRow = row();
-            for (int j = i; j < Math.min(i + 3, inFolder.size()); j++) {
-                final Td.Item it = inFolder.get(j);
-                FrameLayout cellBox = new FrameLayout(this);
-                cellBox.setBackground(cardBg(0xFF10151F, BORDER, 16));
-                ImageView thumb = new ImageView(this);
-                thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                thumb.setBackground(cardBg(0xFF173A52, 0, 16));
-                cellBox.addView(thumb, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                if (it.thumbFileId != 0 && it.thumbFileId != it.fileId)
-                    requestThumb(it.thumbFileId, thumb);
-                if (it.kind.equals("video")) {
-                    TextView badge = tv("\u25b6 " + durationText(it.duration), 10, Color.WHITE, true);
-                    badge.setPadding(dp(7), dp(3), dp(7), dp(3));
-                    badge.setBackground(cardBg(0xB3000000, 0, 99));
-                    FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    blp.gravity = Gravity.BOTTOM | Gravity.END;
-                    blp.setMargins(0, 0, dp(6), dp(6));
-                    cellBox.addView(badge, blp);
-                } else if (it.kind.equals("file")) {
-                    TextView badge = tv("FILE", 10, Color.WHITE, true);
-                    badge.setPadding(dp(7), dp(3), dp(7), dp(3));
-                    badge.setBackground(cardBg(0xB3000000, 0, 99));
-                    FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    blp.gravity = Gravity.BOTTOM | Gravity.END;
-                    blp.setMargins(0, 0, dp(6), dp(6));
-                    cellBox.addView(badge, blp);
-                }
-                cellBox.setOnClickListener(v -> openPreview(it));
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(cell, cell);
-                if (j % 3 != 2) lp.rightMargin = dp(8);
-                gridRow.addView(cellBox, lp);
+        int shown = Math.min(folderGridShown, inFolder.size());
+        long now = System.currentTimeMillis();
+        int cell = (getResources().getDisplayMetrics().widthPixels - dp(36) - dp(18)) / 4;
+        String currentGroup = null;
+        LinearLayout gridRow = null;
+        int inRow = 0;
+        for (int i = 0; i < shown; i++) {
+            final Td.Item it = inFolder.get(i);
+            String group = Meta.dateGroupKey(it.date);
+            if (!group.equals(currentGroup)) {
+                if (gridRow != null && inRow > 0) { add(gridRow); fullWidth(gridRow, 0); space(6); }
+                currentGroup = group;
+                gridRow = null; inRow = 0;
+                TextView head = tv(Meta.dateGroupLabel(it.date, now), 14, TEXT, true);
+                head.setPadding(0, dp(6), 0, dp(8));
+                add(head);
             }
-            add(gridRow); fullWidth(gridRow, 0); space(8);
+            if (gridRow == null) { gridRow = row(); gridRow.setGravity(Gravity.TOP); }
+            FrameLayout cellBox = new FrameLayout(this);
+            cellBox.setBackground(cardBg(0xFF10151F, BORDER, 12));
+            roundClip(cellBox, 12);
+            ImageView thumb = new RoundedImageView(this, dp(12));
+            thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            thumb.setBackground(cardBg(0xFF173A52, 0, 12));
+            cellBox.addView(thumb, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            if (it.thumbFileId != 0 && it.thumbFileId != it.fileId)
+                requestThumb(it.thumbFileId, thumb);
+            if (it.kind.equals("video") || it.kind.equals("file")) {
+                TextView badge = tv(it.kind.equals("video")
+                        ? "\u25b6 " + durationText(it.duration) : "FILE",
+                        9, Color.WHITE, true);
+                badge.setPadding(dp(6), dp(2), dp(6), dp(2));
+                badge.setBackground(cardBg(0xB3000000, 0, 99));
+                FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                blp.gravity = Gravity.BOTTOM | Gravity.END;
+                blp.setMargins(0, 0, dp(5), dp(5));
+                cellBox.addView(badge, blp);
+            }
+            cellBox.setOnClickListener(v -> openPreview(it));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(cell, cell);
+            if (inRow < 3) lp.rightMargin = dp(6);
+            gridRow.addView(cellBox, lp);
+            inRow++;
+            if (inRow == 4) {
+                add(gridRow); fullWidth(gridRow, 0); space(6);
+                gridRow = null; inRow = 0;
+            }
+        }
+        if (gridRow != null && inRow > 0) { add(gridRow); fullWidth(gridRow, 0); space(6); }
+        if (shown < inFolder.size()) {
+            Button more = ghostButton("Show more \u2014 " + Meta.itemsLabel(shown)
+                    + " of " + Meta.itemsLabel(inFolder.size()) + " shown");
+            add(more); fullWidth(more, 10);
+            more.setOnClickListener(v -> {
+                final int y = scrollView == null ? 0 : scrollView.getScrollY();
+                folderGridShown += FOLDER_GRID_PAGE;
+                render();
+                if (scrollView != null) scrollView.post(() -> scrollView.scrollTo(0, y));
+            });
         }
     }
-
 
     /** Choose folders: per-folder auto-backup ON/OFF, blue ON pills. */
     void renderChooseFolders() {
@@ -1513,6 +1711,112 @@ public final class MainActivity extends Activity {
         Button now = primaryButton("Back up new files now");
         add(now); fullWidth(now, 6);
         now.setOnClickListener(v -> backupNow());
+    }
+
+    /** Needs attention: files that stalled/errored after bounded retries.
+     *  They are skipped, never marked done, never deleted from the phone;
+     *  Retry all re-queues them within Wi-Fi/daily-limit rules. */
+    void renderNeedsAttention() {
+        header(); space(14);
+        TextView back = tv("\u2039  Home", 14, SKY, true);
+        back.setOnClickListener(v -> { screen = "home"; render(); });
+        add(back); space(10);
+        add(tv("Needs attention", 24, TEXT, true)); space(6);
+        List<Store.Failed> failed = store.failedList();
+        add(tv(failed.size() + (failed.size() == 1 ? " file" : " files")
+                + " could not be uploaded. Everything else is safe.",
+                12, MUTED, false));
+        space(14);
+        if (failed.isEmpty()) {
+            LinearLayout c = card();
+            c.addView(tv("Nothing needs attention. Every file is safe.",
+                    14, MUTED, false));
+            add(c); fullWidth(c, 0);
+            return;
+        }
+        for (Store.Failed f : failed) {
+            LinearLayout c = card();
+            TextView name = tv(Meta.shortName(f.name, 42), 14, TEXT, true);
+            name.setSingleLine(true);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            c.addView(name);
+            c.addView(tv(f.folder + " \u00b7 " + Meta.humanSize(f.size), 12, MUTED, false));
+            TextView reason = tv(f.reason, 12, 0xFFFFC65C, false);
+            reason.setPadding(0, dp(4), 0, 0);
+            c.addView(reason);
+            add(c); fullWidth(c, 0); space(10);
+        }
+        Button retry = primaryButton("Retry all");
+        add(retry); fullWidth(retry, 6);
+        retry.setOnClickListener(v -> retryFailed());
+        add(tv("Retry respects Wi-Fi only and today's daily limit. "
+                + "Files stay on your phone either way.", 12, MUTED, false));
+    }
+
+    void retryFailed() {
+        if (td == null || td.chatId == 0) { toast("Wait until the vault is ready."); return; }
+        if (Uploader.isOtherRunning(uploader)) {
+            toast("Auto backup is already running in the background.");
+            return;
+        }
+        if (store.wifiOnly() && !AutoBackup.isUnmetered(this)) {
+            toast("Wi-Fi only is on and this connection is metered, so nothing was uploaded.");
+            return;
+        }
+        List<Store.Failed> failed = store.failedList();
+        int allowance = Meta.effectiveQueueCap(store.dailyLimitOn(),
+                store.todayCount(), store.dailyLimit(), failed.size(),
+                uploader == null ? 0 : uploader.pending());
+        if (allowance <= 0) {
+            toast("Daily limit reached \u2014 retry tomorrow. Today: "
+                    + store.todayCount() + " / " + store.dailyLimit());
+            return;
+        }
+        toast("Retrying failed files\u2026");
+        new Thread(() -> {
+            int queued = 0;
+            File dir = new File(getCacheDir(), "autobackup");
+            dir.mkdirs();
+            for (Store.Failed f : failed) {
+                if (queued >= allowance) break;
+                if (f.sourcePath == null || f.sourcePath.isEmpty()) continue;
+                File copy = new File(dir, "retry-" + System.nanoTime()
+                        + "-" + new File(f.name).getName());
+                boolean okCopy = false;
+                try (InputStream in = getContentResolver()
+                        .openInputStream(Uri.parse(f.sourcePath));
+                     FileOutputStream out = new FileOutputStream(copy)) {
+                    if (in != null) {
+                        byte[] buf = new byte[128 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                        okCopy = copy.length() > 0;
+                    }
+                } catch (Exception ignored) {}
+                if (!okCopy) {
+                    try { copy.delete(); } catch (Exception ignored) {}
+                    store.recordFailed(f.name, f.folder, f.size,
+                            "File could not be read", f.mediaKey, f.sourcePath);
+                    continue;
+                }
+                Uploader.Job job = new Uploader.Job(copy, f.name, f.folder);
+                job.mediaKey = f.mediaKey.isEmpty() ? null : f.mediaKey;
+                job.sourcePath = f.sourcePath;
+                job.deleteAfter = true;
+                uploader.add(job);
+                queued++;
+            }
+            final int q = queued;
+            runOnUiThread(() -> {
+                if (q > 0) {
+                    toast("Retrying " + q + " file(s)\u2026");
+                    screen = "home"; render(); uploader.start();
+                } else {
+                    toast("Could not re-queue those files. They stay in Needs attention.");
+                    render();
+                }
+            });
+        }).start();
     }
 
     // ---------- settings ----------
@@ -1594,6 +1898,12 @@ public final class MainActivity extends Activity {
         Button chooseFolders = ghostButton("Choose folders");
         c2.addView(chooseFolders); fullWidth(chooseFolders, 11);
         chooseFolders.setOnClickListener(v -> { screen = "choosefolders"; render(); });
+        int failedN = store.failedCount();
+        if (failedN > 0) {
+            Button attention = ghostButton("Needs attention (" + failedN + ")");
+            c2.addView(attention); fullWidth(attention, 11);
+            attention.setOnClickListener(v -> { screen = "needsattention"; render(); });
+        }
         String lastScan = store.lastScanText();
         if (!lastScan.isEmpty()) {
             TextView scanInfo = tv(lastScan, 12, MUTED, false);
@@ -1678,6 +1988,11 @@ public final class MainActivity extends Activity {
     }
 
     void backupNow() {
+        if (backupScanning) { toast("Already checking all folders…"); return; }
+        if (Uploader.isOtherRunning(uploader)) {
+            toast("Auto backup is already running in the background.");
+            return;
+        }
         if (td == null || td.chatId == 0) { toast("Wait until the vault is ready."); return; }
         if (store.wifiOnly() && !AutoBackup.isUnmetered(this)) {
             toast("Wi-Fi only is on and this connection is metered, so nothing was uploaded.");
@@ -1685,9 +2000,11 @@ public final class MainActivity extends Activity {
         }
         requestMediaPermissions();
         toast("Checking all folders…");
+        backupScanning = true;
         new Thread(() -> {
             AutoBackup.ScanResult r = AutoBackup.queueNewMedia(this, store, uploader, 100);
             runOnUiThread(() -> {
+                backupScanning = false;
                 toast(r.message());
                 if (r.queued > 0) { screen = "home"; render(); uploader.start(); }
                 else render(); // refresh the last-scan line in Settings

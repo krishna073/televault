@@ -38,6 +38,9 @@ public final class BackupJob extends JobService {
         if (!store.autoBackup()) return false;
         if (store.dailyLimitReached()) return false; // periodic job retries tomorrow
         if (store.wifiOnly() && !AutoBackup.isUnmetered(this)) return false;
+        // App already connected/uploading: a second TDLib client on the
+        // same database can stall both. Next periodic run will catch up.
+        if (Td.anyAlive() || Uploader.isAnyRunning()) return false;
         int slot = store.activeSlot();
         if (!store.hasCreds(slot) || !store.loggedIn(slot)) return false;
         notifyUser("TeleVault auto backup is running…");

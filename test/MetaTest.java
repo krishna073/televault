@@ -196,6 +196,137 @@ public class MetaTest {
         check(Meta.uniqueName("archive.tar.gz", 2).equals("archive.tar (2).gz"),
                 "unique name keeps extension");
 
+        // folder cards (v1.0.4, Google Photos Collections style)
+        check(Meta.folderDisplayName("DCIM/Camera").equals("Camera"),
+                "display name DCIM/Camera -> Camera");
+        check(Meta.folderDisplayName("Pictures/Screenshots").equals("Screenshots"),
+                "display name Screenshots");
+        check(Meta.folderDisplayName("WhatsApp/Media/WhatsApp Images")
+                .equals("WhatsApp Images"), "display name WhatsApp Images");
+        check(Meta.folderDisplayName("Download").equals("Download"),
+                "display name single segment");
+        check(Meta.folderDisplayName("DCIM/Camera/").equals("Camera"),
+                "display name trailing slash");
+        check(Meta.folderDisplayName("Family").equals("Family"),
+                "display name manual folder");
+        check(Meta.folderDisplayName("").equals("All files")
+                && Meta.folderDisplayName(null).equals("All files"),
+                "display name empty fallback");
+        check(Meta.itemsLabel(3036).equals("3,036 items"), "items label grouped");
+        check(Meta.itemsLabel(496).equals("496 items"), "items label plain");
+        check(Meta.itemsLabel(1).equals("1 item"), "items label singular");
+        check(Meta.itemsLabel(0).equals("0 items"), "items label zero");
+        check(Meta.folderBadge(true, 21).equals("\u2713 Safe"), "badge safe when backed up");
+        check(Meta.folderBadge(true, 0).equals("ON"), "badge ON when empty");
+        check(Meta.folderBadge(false, 21).equals("OFF"), "badge OFF wins over safe");
+        check(Meta.compareFolders("DCIM/Camera", 3036, "Pictures/Screenshots", 496) < 0,
+                "folder sort biggest first");
+        check(Meta.compareFolders("Telegram", 7, "Facebook", 12) > 0,
+                "folder sort smaller later");
+        check(Meta.compareFolders("DCIM/Camera", 5, "Pictures/Camera", 5) < 0,
+                "folder sort equal counts by path");
+
+        // date grouping for the inside-folder grid (Asia/Dhaka)
+        long nowMs = java.time.Instant.parse("2026-12-30T07:53:00Z").toEpochMilli();
+        check(Meta.dateGroupLabel(nowMs / 1000, nowMs).equals("Today"),
+                "date group today");
+        check(Meta.dateGroupLabel(nowMs / 1000 - 86400, nowMs).equals("Yesterday"),
+                "date group yesterday");
+        check(Meta.dateGroupLabel(nowMs / 1000 - 2 * 86400, nowMs)
+                .equals("28 Dec 2026"), "date group older date");
+        check(Meta.dateGroupLabel(0, nowMs).equals("Earlier"), "date group unknown");
+        check(Meta.dateGroupKey(nowMs / 1000).equals("2026-12-30"),
+                "date group key Dhaka day");
+        // 18:30 UTC is already the next day in Dhaka
+        long lateUtc = java.time.Instant.parse("2026-12-30T18:30:00Z").toEpochMilli();
+        check(Meta.dateGroupKey(lateUtc / 1000).equals("2026-12-31"),
+                "date group key rolls over in Dhaka");
+
+        // queue cap must subtract already-pending (108 in progress bug)
+        check(Meta.effectiveQueueCap(true, 2, 50, 100, 0) == 48,
+                "effective cap empty queue");
+        check(Meta.effectiveQueueCap(true, 2, 50, 100, 48) == 0,
+                "effective cap full queue adds nothing");
+        check(Meta.effectiveQueueCap(true, 2, 50, 100, 108) == 0,
+                "effective cap over-full queue never negative");
+        check(Meta.effectiveQueueCap(true, 25, 50, 100, 10) == 15,
+                "effective cap pending subtracted");
+        check(Meta.effectiveQueueCap(false, 0, 50, 100, 30) == 70,
+                "effective cap limit off still bounded by caller cap");
+
+        // stall watchdog states
+        check(Meta.stallState(1000, 1000 + 30_000) == 0, "stall progressing");
+        check(Meta.stallState(1000, 1000 + 60_000) == 1, "stall warn at 60s");
+        check(Meta.stallState(1000, 1000 + 179_000) == 1, "stall still waiting");
+        check(Meta.stallState(1000, 1000 + 240_000) == 2, "stall retry at bound");
+
+        // long filename middle truncation
+        String longName = "AQMtS5fCgu9a_-gQ4FpjDlKHgojGkyEg.mp4";
+        String shortened = Meta.shortName(longName, 30);
+        check(shortened.length() <= 30 && shortened.endsWith(".mp4")
+                && shortened.contains("\u2026"), "short name keeps extension");
+        check(Meta.shortName("IMG_001.jpg", 42).equals("IMG_001.jpg"),
+                "short name untouched when short");
+        check(Meta.shortName(null, 42).equals(""), "short name null safe");
+
+        // stall retry/skip decision: bounded, then skip (not lost)
+        check(Meta.stallAction(0) == 1, "stall first time retries");
+        check(Meta.stallAction(1) == 1, "stall second time retries");
+        check(Meta.stallAction(2) == 2, "stall third time skips for next scan");
+
+        // copy-cache budget counts copies from earlier scans too
+        long copyCap = 200L * 1024 * 1024;
+        check(Meta.copyFits(0, 0, 500L * 1024 * 1024, copyCap, 0),
+                "one huge video may queue alone");
+        check(!Meta.copyFits(150L * 1024 * 1024, 0, 100L * 1024 * 1024, copyCap, 0),
+                "existing copies count against budget");
+        check(Meta.copyFits(100L * 1024 * 1024, 50L * 1024 * 1024,
+                40L * 1024 * 1024, copyCap, 3), "copies within budget fit");
+        check(!Meta.copyFits(0, 190L * 1024 * 1024, 20L * 1024 * 1024, copyCap, 5),
+                "scan copies stop at budget");
+
+        // small files get a short stall bound (Facebook mp4 at 0% bug)
+        check(Meta.stallRetryMs(3L * 1024 * 1024) == 90_000L,
+                "small file stall bound 90s");
+        check(Meta.stallRetryMs(500L * 1024 * 1024) == 240_000L,
+                "large file stall bound 240s");
+        check(Meta.stallState(0, 89_000, 3L * 1024 * 1024) == 1,
+                "small file waiting before bound");
+        check(Meta.stallState(0, 90_000, 3L * 1024 * 1024) == 2,
+                "small file retries at 90s");
+
+        // progress update matching: id, path, or active same-size upload
+        check(Meta.progressMatches(7, 7, null, "/x/a.mp4", false, 0, 100),
+                "progress match by file id");
+        check(Meta.progressMatches(9, 7, "/x/a.mp4", "/x/a.mp4", false, 0, 100),
+                "progress match by local path after renumber");
+        check(Meta.progressMatches(9, 7, null, "/x/a.mp4", true, 100, 100),
+                "progress match active same size");
+        check(!Meta.progressMatches(9, 7, "/x/b.mp4", "/x/a.mp4", true, 50, 100),
+                "progress no match other file");
+        check(!Meta.progressMatches(9, 0, null, "/x/a.mp4", false, 100, 100),
+                "progress no match inactive unknown");
+
+        // Needs attention failed-upload records
+        String rec = Meta.encodeFailed("AQ long name.mp4", "Download", 3100000,
+                "Upload stalled \u2014 skipped for now", 1798600000L,
+                "42|3100000|123", "content://media/external/video/media/42");
+        String[] dec = Meta.decodeFailed(rec);
+        check(dec != null && dec[1].equals("AQ long name.mp4")
+                && dec[2].equals("Download") && dec[3].equals("3100000")
+                && dec[4].contains("stalled") && dec[6].equals("42|3100000|123"),
+                "failed record round-trip");
+        check(Meta.decodeFailed("garbage") == null, "failed record malformed rejected");
+        check(Meta.failedKey("42|1|2", "a.mp4", "Download").equals("m:42|1|2"),
+                "failed key prefers media key");
+        check(Meta.failedKey(null, "a.mp4", "Download").equals("n:a.mp4|Download"),
+                "failed key name+folder fallback");
+        long failNow = java.time.Instant.parse("2026-12-30T07:53:00Z").toEpochMilli();
+        check(Meta.failedBlocksScan(failNow / 1000, failNow),
+                "failed today blocks auto re-queue loop");
+        check(!Meta.failedBlocksScan(failNow / 1000 - 86400, failNow),
+                "failed yesterday may retry on later scan");
+
         System.out.println("ALL " + passed + " TESTS PASSED");
     }
 }
