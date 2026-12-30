@@ -104,7 +104,7 @@ public final class Td {
         try {
             p.applicationVersion = ctx.getPackageManager()
                     .getPackageInfo(ctx.getPackageName(), 0).versionName;
-        } catch (Exception e) { p.applicationVersion = "1.0.1"; }
+        } catch (Exception e) { p.applicationVersion = "1.0.2"; }
         send(p, r -> { if (r instanceof TdApi.Error) listener.onError(errText((TdApi.Error) r)); });
     }
 
@@ -243,6 +243,11 @@ public final class Td {
         public String mime = "";
         public int fileId = 0;
         public int thumbFileId = 0;
+        /** Largest preview that is NOT the original file (medium photo size
+         *  or document/video thumbnail). 0 = no preview available. */
+        public int previewFileId = 0;
+        public int previewWidth = 0;
+        public int previewHeight = 0;
         public String localPath = "";
         public String hash = "";
         public int duration = 0;
@@ -288,16 +293,35 @@ public final class Td {
             it.fileId = d.document.document.id;
             it.size = sizeOf(d.document.document);
             it.localPath = localOf(d.document.document);
-            if (d.document.thumbnail != null) it.thumbFileId = d.document.thumbnail.file.id;
+            if (d.document.thumbnail != null) {
+                it.thumbFileId = d.document.thumbnail.file.id;
+                it.previewFileId = d.document.thumbnail.file.id;
+                it.previewWidth = d.document.thumbnail.width;
+                it.previewHeight = d.document.thumbnail.height;
+            }
             caption = d.caption == null ? "" : d.caption.text;
             it.kind = it.mime.startsWith("image/") ? "photo"
                     : it.mime.startsWith("video/") ? "video" : "file";
         } else if (m.content instanceof TdApi.MessagePhoto) {
             TdApi.MessagePhoto ph = (TdApi.MessagePhoto) m.content;
-            TdApi.PhotoSize best = null, small = null;
+            TdApi.PhotoSize best = null, small = null, medium = null;
             for (TdApi.PhotoSize s : ph.photo.sizes) {
                 if (best == null || s.width > best.width) best = s;
                 if (small == null || s.width < small.width) small = s;
+            }
+            // Medium preview: largest size that is not the original,
+            // preferring at most ~1280px wide so viewing stays light.
+            if (best != null) {
+                for (TdApi.PhotoSize s : ph.photo.sizes) {
+                    if (s.photo.id == best.photo.id) continue;
+                    if (s.width <= 1280 && (medium == null || s.width > medium.width)) medium = s;
+                }
+                if (medium == null) {
+                    for (TdApi.PhotoSize s : ph.photo.sizes) {
+                        if (s.photo.id == best.photo.id) continue;
+                        if (medium == null || s.width < medium.width) medium = s;
+                    }
+                }
             }
             if (best == null) return null;
             it.name = "photo-" + m.id + ".jpg";
@@ -306,7 +330,14 @@ public final class Td {
             it.fileId = best.photo.id;
             it.size = sizeOf(best.photo);
             it.localPath = localOf(best.photo);
-            if (small != null) it.thumbFileId = small.photo.id;
+            if (small != null && small.photo.id != best.photo.id) it.thumbFileId = small.photo.id;
+            if (medium != null) {
+                it.previewFileId = medium.photo.id;
+                it.previewWidth = medium.width;
+                it.previewHeight = medium.height;
+            } else if (it.thumbFileId != 0) {
+                it.previewFileId = it.thumbFileId;
+            }
             caption = ph.caption == null ? "" : ph.caption.text;
         } else if (m.content instanceof TdApi.MessageVideo) {
             TdApi.MessageVideo v = (TdApi.MessageVideo) m.content;
@@ -318,11 +349,18 @@ public final class Td {
             it.fileId = v.video.video.id;
             it.size = sizeOf(v.video.video);
             it.localPath = localOf(v.video.video);
-            if (v.video.thumbnail != null) it.thumbFileId = v.video.thumbnail.file.id;
+            if (v.video.thumbnail != null) {
+                it.thumbFileId = v.video.thumbnail.file.id;
+                it.previewFileId = v.video.thumbnail.file.id;
+                it.previewWidth = v.video.thumbnail.width;
+                it.previewHeight = v.video.thumbnail.height;
+            }
             caption = v.caption == null ? "" : v.caption.text;
         } else {
             return null;
         }
+        if (it.previewFileId == it.fileId) it.previewFileId = 0;
+        if (it.thumbFileId == it.fileId) it.thumbFileId = 0;
         Meta.Parsed parsed = Meta.parseCaption(caption, it.name);
         it.name = parsed.name;
         it.folder = parsed.folder;

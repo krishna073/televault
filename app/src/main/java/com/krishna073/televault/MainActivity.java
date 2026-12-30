@@ -64,7 +64,7 @@ public final class MainActivity extends Activity {
     Uploader uploader;
     LinearLayout content;
     LinearLayout navBar;
-    String screen = "connecting"; // setup|phone|code|password|connecting|problem|home|gallery|preview|folders|settings
+    String screen = "connecting"; // setup|phone|code|password|connecting|problem|home|gallery|preview|fullscreen|folders|settings
     String statusMsg = "";
     String problemMsg = "";
     String passwordHint = "";
@@ -74,6 +74,7 @@ public final class MainActivity extends Activity {
     final Map<Integer, List<ImageView>> thumbViews = new HashMap<>();
     final Map<Integer, Td.Item> downloading = new HashMap<>();
     final Map<Integer, String> thumbPaths = new HashMap<>();
+    final Set<Integer> previewRequested = new HashSet<>();
     Td.Item previewItem = null;
     int downloadPercent = -1;
     boolean updateDialogShowing = false;
@@ -85,7 +86,7 @@ public final class MainActivity extends Activity {
             String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (v != null && !v.isEmpty()) return v;
         } catch (Exception ignored) {}
-        return "1.0.1";
+        return "1.0.2";
     }
     long appVersionCode() {
         try {
@@ -99,6 +100,9 @@ public final class MainActivity extends Activity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         store = new Store(this);
+        // Preview cache hard cap (200 MB) also enforced on every app start.
+        new Thread(() -> PreviewCache.enforceCap(
+                PreviewCache.dir(this), PreviewCache.CAP_BYTES)).start();
         buildShell();
         int slot = store.activeSlot();
         if (store.hasCreds(slot)) {
@@ -285,6 +289,8 @@ public final class MainActivity extends Activity {
     void render() {
         content.removeAllViews();
         thumbViews.clear();
+        if (screen.equals("fullscreen")) content.setPadding(0, 0, 0, 0);
+        else content.setPadding(dp(18), dp(20), dp(18), dp(24));
         switch (screen) {
             case "setup": renderSetup(); break;
             case "phone": renderPhone(); break;
@@ -293,6 +299,7 @@ public final class MainActivity extends Activity {
             case "problem": renderProblem(); break;
             case "gallery": renderGallery(); break;
             case "preview": renderPreview(); break;
+            case "fullscreen": renderFullscreen(); break;
             case "folders": renderFolders(); break;
             case "settings": renderSettings(); break;
             case "home": renderHome(); break;
@@ -714,34 +721,82 @@ public final class MainActivity extends Activity {
     }
 
     void requestThumb(int fileId, ImageView view) {
-        String cached = thumbPaths.get(fileId);
+        requestPreviewImage(fileId, view, 320);
+    }
+
+    /**
+     * Load a preview/thumbnail image through the capped preview cache.
+     * Only preview file ids are ever passed here — never the original file.
+     */
+    void requestPreviewImage(int fileId, ImageView view, int maxDim) {
+        if (fileId == 0) return;
+        File cached = PreviewCache.find(PreviewCache.dir(this), fileId);
         if (cached != null) {
-            Bitmap bmp = BitmapFactory.decodeFile(cached);
+            thumbPaths.put(fileId, cached.getAbsolutePath());
+            Bitmap bmp = decodeSampled(cached.getAbsolutePath(), maxDim);
             if (bmp != null) { view.setImageBitmap(bmp); return; }
         }
         List<ImageView> list = thumbViews.get(fileId);
         if (list == null) { list = new ArrayList<>(); thumbViews.put(fileId, list); }
-        list.add(view);
-        if (td != null) td.send(new TdApi.DownloadFile(fileId, 8, 0, 0, false), r -> {
+        if (!list.contains(view)) list.add(view);
+        if (td == null || previewRequested.contains(fileId)) return;
+        previewRequested.add(fileId);
+        td.send(new TdApi.DownloadFile(fileId, 8, 0, 0, false), r -> {
             if (r instanceof TdApi.File) onFileUpdate((TdApi.File) r);
+            else previewRequested.remove(fileId);
         });
+    }
+
+    static Bitmap decodeSampled(String path, int maxDim) {
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, bounds);
+            int sample = 1;
+            while (bounds.outWidth / (sample * 2) >= maxDim
+                    || bounds.outHeight / (sample * 2) >= maxDim) sample *= 2;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            return BitmapFactory.decodeFile(path, opts);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     void onFileUpdate(TdApi.File f) {
         if (f.local != null && f.local.isDownloadingCompleted
                 && f.local.path != null && !f.local.path.isEmpty()) {
-            thumbPaths.put(f.id, f.local.path);
-            List<ImageView> views = thumbViews.get(f.id);
-            if (views != null) {
-                Bitmap bmp = BitmapFactory.decodeFile(f.local.path);
-                if (bmp != null) for (ImageView v : views) v.setImageBitmap(bmp);
-            }
             Td.Item it = downloading.remove(f.id);
             if (it != null) {
+                // Original file download (explicit Download button only).
                 downloadPercent = -1;
                 if (screen.equals("preview")) render();
                 saveAndOpen(it, new File(f.local.path));
+                return;
             }
+            if (thumbViews.containsKey(f.id) || previewRequested.contains(f.id)) {
+                // Preview/thumbnail: copy into the capped preview cache, then
+                // drop TDLib's own local copy so previews cannot grow the app.
+                previewRequested.remove(f.id);
+                final int fileId = f.id;
+                final String srcPath = f.local.path;
+                new Thread(() -> {
+                    File cached = PreviewCache.put(
+                            PreviewCache.dir(this), fileId, new File(srcPath));
+                    if (td != null) td.send(new TdApi.DeleteFile(fileId), r -> {});
+                    if (cached == null) return;
+                    Bitmap bmp = decodeSampled(cached.getAbsolutePath(), 1600);
+                    runOnUiThread(() -> {
+                        thumbPaths.put(fileId, cached.getAbsolutePath());
+                        List<ImageView> views = thumbViews.get(fileId);
+                        if (bmp != null && views != null) {
+                            for (ImageView v : views) v.setImageBitmap(bmp);
+                        }
+                    });
+                }).start();
+                return;
+            }
+            thumbPaths.put(f.id, f.local.path);
         } else if (downloading.containsKey(f.id) && f.local != null) {
             Td.Item it = downloading.get(f.id);
             long size = it.size > 0 ? it.size : f.expectedSize;
@@ -849,7 +904,8 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (screen.equals("preview")) { screen = "gallery"; render(); }
+        if (screen.equals("fullscreen")) { screen = "preview"; render(); }
+        else if (screen.equals("preview")) { screen = "gallery"; render(); }
         else super.onBackPressed();
     }
 
@@ -904,13 +960,15 @@ public final class MainActivity extends Activity {
                 new int[]{0xFF173A52, 0xFF176BFF, 0xFF123B2A});
         frameBg.setCornerRadius(dp(24));
         frame.setBackground(frameBg);
+        frame.setClipToOutline(true);
         ImageView img = new ImageView(this);
         img.setScaleType(ImageView.ScaleType.CENTER_CROP);
         frame.addView(img, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        // Only the small thumbnail may load for viewing — never the original file.
-        if (it.thumbFileId != 0 && it.thumbFileId != it.fileId) {
-            requestThumb(it.thumbFileId, img);
+        // Medium preview may load for viewing — never the original file.
+        int previewId = it.previewFileId != 0 ? it.previewFileId : it.thumbFileId;
+        if (previewId != 0 && previewId != it.fileId) {
+            requestPreviewImage(previewId, img, 1600);
         } else {
             TextView glyph = tv(it.kind.equals("video") ? "▶"
                     : it.kind.equals("photo") ? "◧" : "▣", 44, Color.WHITE, true);
@@ -939,9 +997,21 @@ public final class MainActivity extends Activity {
             badgeLp.setMargins(0, 0, dp(14), dp(14));
             frame.addView(badge, badgeLp);
         }
+        if ((it.kind.equals("photo") || it.kind.equals("video"))
+                && previewId != 0 && previewId != it.fileId) {
+            TextView hint = tv("Tap for full screen · Pinch to zoom", 11, Color.WHITE, true);
+            hint.setPadding(dp(11), dp(6), dp(11), dp(6));
+            hint.setBackground(cardBg(0x99000000, 0, 99));
+            FrameLayout.LayoutParams hintLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            hintLp.gravity = Gravity.BOTTOM | Gravity.END;
+            hintLp.setMargins(0, 0, dp(14), dp(it.kind.equals("video") ? 48 : 14));
+            frame.addView(hint, hintLp);
+            frame.setOnClickListener(v -> { screen = "fullscreen"; render(); });
+        }
         add(frame);
         frame.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(260)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(430)));
         if (it.kind.equals("video")) {
             space(8);
             add(tv("Preview only — the full video is not downloaded.", 12, MUTED, false));
@@ -986,6 +1056,43 @@ public final class MainActivity extends Activity {
         }
     }
 
+
+    void renderFullscreen() {
+        Td.Item it = previewItem;
+        if (it == null) { screen = "gallery"; renderGallery(); return; }
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackgroundColor(Color.BLACK);
+        ZoomImageView img = new ZoomImageView(this);
+        frame.addView(img, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        int previewId = it.previewFileId != 0 ? it.previewFileId : it.thumbFileId;
+        if (previewId != 0 && previewId != it.fileId) {
+            requestPreviewImage(previewId, img, 2048);
+        }
+        TextView back = tv("‹", 32, Color.WHITE, false);
+        back.setPadding(dp(18), dp(14), dp(22), dp(14));
+        back.setBackground(cardBg(0x66000000, 0, 99));
+        FrameLayout.LayoutParams backLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        backLp.gravity = Gravity.TOP | Gravity.START;
+        backLp.setMargins(dp(14), dp(14), 0, 0);
+        back.setOnClickListener(v -> { screen = "preview"; render(); });
+        frame.addView(back, backLp);
+        TextView name = tv(it.name, 12, Color.WHITE, true);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        name.setPadding(dp(12), dp(7), dp(12), dp(7));
+        name.setBackground(cardBg(0x66000000, 0, 99));
+        FrameLayout.LayoutParams nameLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nameLp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        nameLp.setMargins(dp(24), 0, dp(24), dp(22));
+        frame.addView(name, nameLp);
+        add(frame);
+        int h = getResources().getDisplayMetrics().heightPixels;
+        frame.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, h));
+    }
 
     // ---------- in-app auto-update (GitHub Releases) ----------
     void checkForUpdate(final boolean manual) {
@@ -1281,6 +1388,23 @@ public final class MainActivity extends Activity {
                 + "so original quality is kept. One file can be up to 2 GB.", 12, MUTED, false);
         st.setPadding(0, dp(6), 0, 0);
         c3.addView(st);
+        long cacheBytes = PreviewCache.size(PreviewCache.dir(this));
+        TextView cacheInfo = tv("Preview cache: " + Meta.humanSize(cacheBytes)
+                + " of 200 MB. Previews are kept small and the oldest are "
+                + "removed automatically. Clearing never touches downloaded "
+                + "originals in Downloads/TeleVault.", 12, MUTED, false);
+        cacheInfo.setPadding(0, dp(10), 0, 0);
+        c3.addView(cacheInfo);
+        Button clearCache = ghostButton("Clear cache");
+        c3.addView(clearCache); fullWidth(clearCache, 12);
+        clearCache.setOnClickListener(v -> new Thread(() -> {
+            long freed = PreviewCache.clear(PreviewCache.dir(this));
+            runOnUiThread(() -> {
+                thumbPaths.clear();
+                toast("Preview cache cleared (" + Meta.humanSize(freed) + ").");
+                render();
+            });
+        }).start());
         add(c3); fullWidth(c3, 0); space(14);
 
         add(tv("HOW IT WORKS", 11, MUTED, true)); space(8);

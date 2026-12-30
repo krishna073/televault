@@ -1,5 +1,10 @@
 import com.krishna073.televault.Meta;
+import com.krishna073.televault.PreviewCache;
 import com.krishna073.televault.UpdateCheck;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.file.Files;
 
 public class MetaTest {
     static int passed = 0;
@@ -8,7 +13,15 @@ public class MetaTest {
         passed++;
         System.out.println("ok - " + name);
     }
-    public static void main(String[] args) {
+    static File writeBytes(File f, int bytes, long modified) throws Exception {
+        try (FileOutputStream out = new FileOutputStream(f)) {
+            out.write(new byte[bytes]);
+        }
+        f.setLastModified(modified);
+        return f;
+    }
+
+    public static void main(String[] args) throws Exception {
         String cap = Meta.makeCaption("Family Trip", "IMG 001.jpg", "abc123", 4242);
         Meta.Parsed p = Meta.parseCaption(cap, "fallback.jpg");
         check(p.ours, "caption recognised as ours");
@@ -74,6 +87,48 @@ public class MetaTest {
                 "https://github.com/krishna073/televault/releases/download/v1.0.1/televault.apk"),
                 "asset name exactly televault.apk");
         check(!UpdateCheck.LATEST_PAGE_URL.contains("api.github.com"), "no GitHub API route");
+
+        check(UpdateCheck.isNewer("1.0.2", "1.0.1"), "1.0.2 newer than 1.0.1");
+        check(PreviewCache.CAP_BYTES == 200L * 1024 * 1024, "preview cache cap is 200 MB");
+
+        // preview cache eviction: cap, oldest first, non-cache files untouched
+        File root = Files.createTempDirectory("televault-cache-test").toFile();
+        File cacheDir = new File(root, "preview-cache");
+        cacheDir.mkdirs();
+        File downloads = new File(root, "Downloads-TeleVault");
+        downloads.mkdirs();
+        File original = writeBytes(new File(downloads, "original.jpg"), 5000, 1000);
+        File index = writeBytes(new File(root, "index.tsv"), 2000, 1000);
+        long t = System.currentTimeMillis() - 100000;
+        File old1 = writeBytes(new File(cacheDir, "preview-1.jpg"), 400, t);
+        File old2 = writeBytes(new File(cacheDir, "preview-2.jpg"), 400, t + 1000);
+        File newest = writeBytes(new File(cacheDir, "preview-3.jpg"), 400, t + 2000);
+        check(PreviewCache.size(cacheDir) == 1200, "cache size sums cache files only");
+        long freed = PreviewCache.enforceCap(cacheDir, 500);
+        check(freed == 800, "eviction frees oldest bytes first");
+        check(!old1.exists() && !old2.exists(), "oldest previews evicted");
+        check(newest.exists(), "newest preview kept under cap");
+        check(PreviewCache.size(cacheDir) <= 500, "cache at or under cap after eviction");
+        check(original.exists() && original.length() == 5000, "downloaded original never evicted");
+        check(index.exists(), "local index never evicted");
+
+        // LRU: touching a file makes it survive the next eviction
+        File a = writeBytes(new File(cacheDir, "preview-4.jpg"), 300, t + 3000);
+        PreviewCache.touch(newest);
+        PreviewCache.enforceCap(cacheDir, 450);
+        check(!a.exists() && newest.exists(), "recently used preview survives (LRU)");
+
+        // put() copies into cache and enforces the hard cap
+        File src = writeBytes(new File(root, "thumb-source.png"), 300, t);
+        File put = PreviewCache.put(cacheDir, 99, src);
+        check(put != null && put.exists() && put.getName().equals("preview-99.png"),
+                "put copies preview into cache");
+        check(PreviewCache.find(cacheDir, 99) != null, "find returns cached preview");
+        check(PreviewCache.size(cacheDir) <= PreviewCache.CAP_BYTES, "put keeps cache under 200 MB cap");
+
+        long cleared = PreviewCache.clear(cacheDir);
+        check(cleared > 0 && PreviewCache.size(cacheDir) == 0, "clear empties preview cache");
+        check(original.exists() && index.exists(), "clear never touches originals or index");
 
         System.out.println("ALL " + passed + " TESTS PASSED");
     }

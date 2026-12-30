@@ -27,7 +27,7 @@ Target: Pixel 8 (arm64-v8a only in the APK).
 
 ## Build
 
-`./build-manual.sh 1.0 1` — manual javac + d8 + aapt2 (no Gradle).
+`./build-manual.sh 1.0.2 3` — manual javac + d8 + aapt2 (no Gradle).
 Signing key: `signing/televault.keystore` + `signing/pass.txt` — private,
 never deliver, reuse for every update.
 
@@ -50,7 +50,7 @@ never deliver, reuse for every update.
 
 ## Tests
 
-- `test/MetaTest.java` — 31 JVM checks: caption round-trip (folder/name/
+- `test/MetaTest.java` — 55 JVM checks: caption round-trip (folder/name/
   hash/source id, special chars), dedupe keys, 2 GB limit, human sizes,
   phone masking, friendly errors, daily-limit logic, Asia/Dhaka date
   rollover, flood-wait parsing. All pass.
@@ -85,6 +85,20 @@ never deliver, reuse for every update.
 `io.github.tdlib-android:core:0.1.7` from Maven Central, verify its
 SHA-256 is `806f46c3bb0a5dbb38282fd72ec1f89c72566f4f3363be2c6190e8814acb2a6b`,
 place it at `libs/core-0.1.7.aar`, then run
-`./build-manual.sh 1.0.1 2`. Signing keystore is private and not in git;
+`./build-manual.sh 1.0.2 3`. Signing keystore is private and not in git;
 a fresh clone must generate its own key (updates then will not install
 over Krishna's builds).
+
+## v1.0.2 (30 Dec 2026, versionCode 3)
+
+- Preview B+: full-width tall preview with details card below, tap for
+  full-screen view with pinch-to-zoom and double-tap zoom. Viewing fetches
+  only a medium preview (largest TDLib photo size that is not the original,
+  or the document/video thumbnail) — never the original file.
+- Preview cache hard-capped at 200 MB in a dedicated `preview-cache`
+  directory: oldest (least recently used) previews are evicted first,
+  enforced after each preview download and on app start. Settings shows
+  the current cache size with a "Clear cache" button. Clearing/eviction
+  never touches Downloads/TeleVault originals or the local index.
+- This release is the auto-update proof: installed v1.0.1 should prompt
+  "New update available" on app open.

@@ -22,7 +22,7 @@ import static org.junit.Assert.assertEquals;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, qualifiers = "w412dp-h915dp",
-        manifest = "/home/hatch/workspace/televault/.build/build2/AndroidManifest.xml",
+        manifest = "/home/hatch/workspace/televault/.build/build3/AndroidManifest.xml",
         resourceDir = "/home/hatch/workspace/televault/app/src/main/res")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class RenderTest {
@@ -92,6 +92,25 @@ public class RenderTest {
             if (it.kind.equals("video")) it.duration = 161;
             items.add(it);
         }
+        // seed a real preview image in the capped preview cache (sample only)
+        File cacheDir = PreviewCache.dir(a);
+        Bitmap sample = Bitmap.createBitmap(900, 1400, Bitmap.Config.ARGB_8888);
+        Canvas sc = new Canvas(sample);
+        android.graphics.Paint paint = new android.graphics.Paint();
+        for (int y = 0; y < 1400; y += 8) {
+            paint.setColor(android.graphics.Color.rgb(
+                    40 + y * 180 / 1400, 120, 220 - y * 140 / 1400));
+            sc.drawRect(0, y, 900, y + 8, paint);
+        }
+        File sampleFile = new File(cacheDir, "preview-9001.jpg");
+        try (FileOutputStream fos = new FileOutputStream(sampleFile)) {
+            sample.compress(Bitmap.CompressFormat.JPEG, 90, fos);
+        }
+        items.get(0).thumbFileId = 9001;
+        items.get(0).previewFileId = 9001;
+        items.get(0).previewWidth = 900;
+        items.get(0).previewHeight = 1400;
+        items.get(0).fileId = 7001;
         a.items = items;
         a.store.addFolder("Family");
         a.store.addFolder("Documents");
@@ -117,6 +136,16 @@ public class RenderTest {
         assertEquals("preview", a.screen);
         assertTrue("viewing must not start an original download", a.downloading.isEmpty());
         shot(a, "test-render-preview-photo.png");
+
+        // full-screen view from the preview (pinch zoom screen)
+        a.screen = "fullscreen";
+        a.render();
+        ShadowLooper.idleMainLooper();
+        assertEquals("fullscreen", a.screen);
+        assertTrue("full screen must not download the original", a.downloading.isEmpty());
+        shot(a, "test-render-fullscreen.png");
+        a.onBackPressed();
+        assertEquals("preview", a.screen);
 
         // video preview variant
         a.openPreview(items.get(1));
