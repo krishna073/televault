@@ -95,7 +95,7 @@ public final class MainActivity extends Activity {
             String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (v != null && !v.isEmpty()) return v;
         } catch (Exception ignored) {}
-        return "1.0.6";
+        return "1.0.7";
     }
     long appVersionCode() {
         try {
@@ -367,6 +367,11 @@ public final class MainActivity extends Activity {
                 render();
                 refreshItems(false); // background, throttled; counts update live
                 BackupJob.schedule(MainActivity.this, store);
+                // The upload queue is memory-only: if the process died
+                // mid-day, reopening must rescan and refill it up to
+                // today's remaining allowance, or the day silently
+                // stops short of the limit (28/100, 31 Dec 2026).
+                maybeAutoRescan();
             }
             @Override public void onChannelProblem(String message) {
                 screen = "problem"; problemMsg = message; render();
@@ -407,6 +412,10 @@ public final class MainActivity extends Activity {
                     ChannelIndexSync.maybeSync(MainActivity.this, td, store, null);
                 scheduleLiveRender();
                 refreshItems(false);
+                // A batch can end before the daily allowance does (the
+                // 200 MB copy budget queues in chunks): rescan and keep
+                // going until the limit or a scan finds nothing left.
+                if (!cancelled) maybeAutoRescan();
             }
         });
         td.start();
@@ -567,8 +576,11 @@ public final class MainActivity extends Activity {
         LinearLayout hr = row();
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL);
-        left.addView(tv(uploadPercent >= 0 ? "Backing up…"
-                : scanning ? "Checking vault…" : "All backed up", 12, MUTED, false));
+        left.addView(tv(Meta.homeStatus(
+                uploadPercent >= 0 || (uploader != null && uploader.running),
+                scanning || backupScanning, store.autoBackup(),
+                store.dailyLimitReached(), store.lastAutoScan(),
+                store.lastScanNewFiles(), store.lastScanError()), 12, MUTED, false));
         left.addView(tv(String.format(Locale.US, "%,d", counts[0]), 30, TEXT, true));
         String when = store.countsWhen() > 0
                 ? "files · checked " + new SimpleDateFormat("d MMM, h:mm a", Locale.US)
@@ -683,17 +695,26 @@ public final class MainActivity extends Activity {
     /** Channel refresh. Automatic ones (app open, batch finished) are
      *  throttled; the manual Refresh vault button always runs. Local
      *  counts are already correct, this only reconciles with Telegram. */
-    void refreshItems(boolean manual) {
+    void refreshItems(boolean manual) { refreshItems(manual, 0); }
+
+    void refreshItems(boolean manual, int attempt) {
         if (td == null || td.chatId == 0 || scanning) return;
         long now = System.currentTimeMillis();
         if (!manual && now - lastAutoRefreshAt < 60_000) return;
         lastAutoRefreshAt = now;
         scanning = true;
         scheduleLiveRender();
+        final int knownBefore = items.size();
         td.scanHistory(1000, (list, error) -> {
             scanning = false;
             if (error != null) { toast(error); scheduleLiveRender(); return; }
-            items = list;
+            // Union, never replace: a partial history load (1 file
+            // returned for a 146-file vault) must not shrink the list
+            // or the saved counts. Retry once so fresh data still lands.
+            boolean partial = Meta.partialScan(knownBefore, list.size());
+            items = unionItems(items, list);
+            if (partial && attempt == 0)
+                liveHandler.postDelayed(() -> refreshItems(true, 1), 4000);
             // Merge the hidden channel index (exact folders/hash/media
             // keys clean captions no longer carry), then fetch a newer
             // index from the channel if there is one. This is what makes
@@ -712,10 +733,59 @@ public final class MainActivity extends Activity {
         });
     }
 
+    /** Union of the known vault list and a fresh channel scan, matched
+     *  by message id then name+size. Scanned fields win, but exact
+     *  folder/hash/media key already known are never lost, and a
+     *  partial scan can never shrink the vault. */
+    static List<Td.Item> unionItems(List<Td.Item> existing, List<Td.Item> scanned) {
+        List<Td.Item> out = new ArrayList<>();
+        java.util.Map<Long, Td.Item> byMsg = new java.util.HashMap<>();
+        java.util.Map<String, Td.Item> byKey = new java.util.HashMap<>();
+        if (existing != null) for (Td.Item it : existing) {
+            out.add(it);
+            if (it.messageId != 0) byMsg.put(it.messageId, it);
+            byKey.put(Meta.dedupeKey(it.name, it.size), it);
+        }
+        if (scanned != null) for (Td.Item s : scanned) {
+            Td.Item match = s.messageId != 0 ? byMsg.get(s.messageId) : null;
+            if (match == null) match = byKey.get(Meta.dedupeKey(s.name, s.size));
+            if (match == null) {
+                out.add(s);
+                if (s.messageId != 0) byMsg.put(s.messageId, s);
+                byKey.put(Meta.dedupeKey(s.name, s.size), s);
+                continue;
+            }
+            // Fresh scan wins, richer known fields survive.
+            if (match.folder != null && match.folder.contains("/")
+                    && (s.folder == null || !s.folder.contains("/")))
+                s.folder = match.folder;
+            if ((s.hash == null || s.hash.isEmpty()) && match.hash != null)
+                s.hash = match.hash;
+            if ((s.mediaKey == null || s.mediaKey.isEmpty())
+                    && match.mediaKey != null) s.mediaKey = match.mediaKey;
+            if (s.sourceId == 0) s.sourceId = match.sourceId;
+            if (s.thumbFileId == 0) s.thumbFileId = match.thumbFileId;
+            if (s.previewFileId == 0) {
+                s.previewFileId = match.previewFileId;
+                s.previewWidth = match.previewWidth;
+                s.previewHeight = match.previewHeight;
+            }
+            out.set(out.indexOf(match), s);
+            if (s.messageId != 0) byMsg.put(s.messageId, s);
+            byKey.put(Meta.dedupeKey(s.name, s.size), s);
+        }
+        java.util.Collections.sort(out,
+                (a, b) -> Integer.compare(b.date, a.date));
+        return out;
+    }
+
     void applyItems() {
         int[] c = currentCounts();
-        store.saveCounts(c[0], c[1], c[2], System.currentTimeMillis());
-        Set<String> idx = new HashSet<>();
+        int[] saved = store.counts();
+        // Counts never shrink from a partial reconciliation.
+        if (c[0] >= saved[0] || saved[0] == 0)
+            store.saveCounts(c[0], c[1], c[2], System.currentTimeMillis());
+        Set<String> idx = store.indexKeys();
         Set<String> done = store.mediaDone();
         boolean doneChanged = false;
         for (Td.Item it : items) {
@@ -2215,27 +2285,57 @@ public final class MainActivity extends Activity {
         render();
     }
 
-    void backupNow() {
-        if (backupScanning) { toast("Already checking all folders…"); return; }
+    /** Silent refill: on app open and after each batch, rescan phone
+     *  folders and queue up to today's remaining allowance. No toasts,
+     *  no permission prompts — manual "Back up new files now" keeps
+     *  those. Respects auto-backup, Wi-Fi-only and the daily limit. */
+    void maybeAutoRescan() {
+        if (td == null || td.chatId == 0 || uploader == null) return;
+        if (!Meta.shouldAutoRescan(store.autoBackup(), store.wifiOnly(),
+                AutoBackup.isUnmetered(this), store.dailyLimitReached(),
+                backupScanning, Uploader.isOtherRunning(uploader))) return;
+        if (AutoBackup.permissionState(this) == 0) return;
+        backupNow(true);
+    }
+
+    void backupNow() { backupNow(false); }
+
+    void backupNow(boolean silent) {
+        if (backupScanning) {
+            if (!silent) toast("Already checking all folders…");
+            return;
+        }
         if (Uploader.isOtherRunning(uploader)) {
-            toast("Auto backup is already running in the background.");
+            if (!silent) toast("Auto backup is already running in the background.");
             return;
         }
-        if (td == null || td.chatId == 0) { toast("Wait until the vault is ready."); return; }
+        if (td == null || td.chatId == 0) {
+            if (!silent) toast("Wait until the vault is ready.");
+            return;
+        }
         if (store.wifiOnly() && !AutoBackup.isUnmetered(this)) {
-            toast("Wi-Fi only is on and this connection is metered, so nothing was uploaded.");
+            if (!silent) toast("Wi-Fi only is on and this connection is metered, so nothing was uploaded.");
             return;
         }
-        requestMediaPermissions();
-        toast("Checking all folders…");
+        if (!silent) {
+            requestMediaPermissions();
+            toast("Checking all folders…");
+        }
         backupScanning = true;
+        scheduleLiveRender();
         new Thread(() -> {
             AutoBackup.ScanResult r = AutoBackup.queueNewMedia(this, store, uploader, 100);
             runOnUiThread(() -> {
                 backupScanning = false;
-                toast(r.message());
-                if (r.queued > 0) { screen = "home"; render(); uploader.start(); }
-                else render(); // refresh the last-scan line in Settings
+                if (!silent) toast(r.message());
+                if (r.queued > 0) {
+                    if (!silent) screen = "home";
+                    renderPreservingScroll();
+                    uploader.start();
+                } else {
+                    // Honest status (last scan) shows on Home/Settings.
+                    renderPreservingScroll();
+                }
             });
         }).start();
     }

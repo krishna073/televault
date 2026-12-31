@@ -31,7 +31,7 @@ Target: Pixel 8 (arm64-v8a only in the APK).
 
 ## Build
 
-`./build-manual.sh 1.0.5 6` — manual javac + d8 + aapt2 (no Gradle).
+`./build-manual.sh 1.0.7 8` — manual javac + d8 + aapt2 (no Gradle).
 Signing key: `signing/televault.keystore` + `signing/pass.txt` — private,
 never deliver, reuse for every update.
 
@@ -54,7 +54,7 @@ never deliver, reuse for every update.
 
 ## Tests
 
-- `test/MetaTest.java` — 172 JVM checks: clean + legacy caption parsing,
+- `test/MetaTest.java` — 196 JVM checks: clean + legacy caption parsing,
   hidden index JSON round-trip/merge/throttle, dedupe keys, 2 GB limit,
   human sizes,
   phone masking, friendly errors, daily-limit logic, Asia/Dhaka date
@@ -91,7 +91,7 @@ never deliver, reuse for every update.
 `io.github.tdlib-android:core:0.1.7` from Maven Central, verify its
 SHA-256 is `806f46c3bb0a5dbb38282fd72ec1f89c72566f4f3363be2c6190e8814acb2a6b`,
 place it at `libs/core-0.1.7.aar`, then run
-`./build-manual.sh 1.0.5 6`. Signing keystore is private and not in git;
+`./build-manual.sh 1.0.7 8`. Signing keystore is private and not in git;
 a fresh clone must generate its own key (updates then will not install
 over Krishna's builds).
 
@@ -199,3 +199,28 @@ over Krishna's builds).
   a throttled background channel refresh on open then reconciles and
   updates counts live ("Checking vault…" while it runs). Manual
   "Refresh vault" still always runs.
+
+## v1.0.7 (31 Dec 2026, versionCode 8)
+
+- Count honesty: channel reconciliation now union-merges with the known
+  vault list instead of replacing it, the chat is opened before history
+  is read, and paging continues while the channel reports more history.
+  A partial history load (1 file returned for a 146-file vault) can no
+  longer shrink Home counts or the saved counts; a partial result is
+  retried once in the background.
+- Queue refill: the upload queue is memory-only, so opening the app —
+  and finishing each upload batch — now rescans phone folders silently
+  and refills the queue up to today's remaining daily allowance
+  (auto-backup, Wi-Fi-only, per-folder toggles, dedupe and
+  Needs-attention rules unchanged). A killed process no longer stops
+  the day short of the limit (28/100 on 31 Dec 2026). The periodic
+  BackupJob likewise rescans between batches. Home status is honest:
+  "All backed up" only when a scan finds nothing left, otherwise
+  "More to back up" / "Daily limit reached" / "Auto backup is off".
+- Takeover protection: the other account's member status is checked
+  first; already-admin shows the success note, and a failed re-add can
+  never overwrite it with a false warning. Manual-add guidance appears
+  only when the account truly is not admin/member.
+- Notifications: tapping a backup notification opens the app (existing
+  task to front); progress stays ongoing, completion/failure does not
+  and dismisses on tap.

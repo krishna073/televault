@@ -240,6 +240,10 @@ public final class Store {
                 keys.add(f.mediaKey);
         return keys;
     }
+    /** New files the last scan found (before caps); drives the honest
+     *  Home status — "All backed up" only when this is zero. */
+    public int lastScanNewFiles() { return p.getInt("scanNew", 0); }
+    public String lastScanError() { return p.getString("scanError", ""); }
     public long lastAutoScan() { return p.getLong("lastAutoScan", 0); }
     public void setLastAutoScan(long v) { p.edit().putLong("lastAutoScan", v).apply(); }
     public void saveLastScan(int found, int folders, int newFiles, int queued, String error) {

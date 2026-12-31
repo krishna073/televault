@@ -208,32 +208,62 @@ public final class Td {
         tryAddOtherAccount();
     }
 
-    /** Takeover: make sure the other account is an administrator of the same channel. */
+    /** Takeover: make sure the other account is an administrator of the
+     *  same channel. Check first — if it already is admin (Krishna set
+     *  this up by hand on 30 Dec 2026), Telegram rejects adding it again,
+     *  and that rejection must never overwrite the success state with a
+     *  false warning. */
     public void tryAddOtherAccount() {
         int other = Store.other(slot);
         long otherId = store.userId(other);
         if (otherId == 0 || otherId == myUserId || chatId == 0) return;
+        send(new TdApi.GetChatMember(chatId, new TdApi.MessageSenderUser(otherId)), r -> {
+            if (r instanceof TdApi.ChatMember) {
+                TdApi.ChatMemberStatus st = ((TdApi.ChatMember) r).status;
+                if (st instanceof TdApi.ChatMemberStatusAdministrator
+                        || st instanceof TdApi.ChatMemberStatusCreator) {
+                    store.setTakeoverNote(Meta.takeoverSuccessNote(other));
+                    return;
+                }
+                if (st instanceof TdApi.ChatMemberStatusMember
+                        || st instanceof TdApi.ChatMemberStatusRestricted) {
+                    promoteOtherAccount(other, otherId, true);
+                    return;
+                }
+            }
+            addOtherAccount(other, otherId);
+        });
+    }
+
+    private void addOtherAccount(int other, long otherId) {
         send(new TdApi.AddChatMember(chatId, otherId, 0), r -> {
             boolean added = r instanceof TdApi.FailedToAddMembers
                     && ((TdApi.FailedToAddMembers) r).failedToAddMembers.length == 0;
-            TdApi.ChatAdministratorRights rights = new TdApi.ChatAdministratorRights(
-                    true, true, true, true, true, true, true, true, true, true,
-                    true, true, true, true, true, true, true, false);
-            send(new TdApi.SetChatMemberStatus(chatId, new TdApi.MessageSenderUser(otherId),
-                    new TdApi.ChatMemberStatusAdministrator(true, rights)), r2 -> {
-                if (r2 instanceof TdApi.Ok) {
-                    store.setTakeoverNote("Account " + other + " is an administrator of the TELEVAULT channel. "
-                            + "If one account is lost, the other keeps full control of every file.");
-                } else if (added) {
-                    store.setTakeoverNote("Account " + other + " was added to the TELEVAULT channel, "
-                            + "but could not be made administrator automatically. In Telegram, open TELEVAULT, "
-                            + "tap its name, then Administrators, and promote that account.");
-                } else {
-                    store.setTakeoverNote("Telegram did not let the app add Account " + other + " automatically "
-                            + "(privacy settings can block this). In Telegram with this account, open the TELEVAULT "
-                            + "channel, tap its name, then Administrators, and add the other account there.");
-                }
-            });
+            promoteOtherAccount(other, otherId, added);
+        });
+    }
+
+    private void promoteOtherAccount(int other, long otherId, boolean isMember) {
+        TdApi.ChatAdministratorRights rights = new TdApi.ChatAdministratorRights(
+                true, true, true, true, true, true, true, true, true, true,
+                true, true, true, true, true, true, true, false);
+        send(new TdApi.SetChatMemberStatus(chatId, new TdApi.MessageSenderUser(otherId),
+                new TdApi.ChatMemberStatusAdministrator(true, rights)), r2 -> {
+            if (r2 instanceof TdApi.Ok) {
+                store.setTakeoverNote(Meta.takeoverSuccessNote(other));
+            } else if (isMember) {
+                store.setTakeoverNote(Meta.noteAfterTakeoverFailure(
+                        store.takeoverNote(), other,
+                        "Account " + other + " was added to the TELEVAULT channel, "
+                        + "but could not be made administrator automatically. In Telegram, open TELEVAULT, "
+                        + "tap its name, then Administrators, and promote that account."));
+            } else {
+                store.setTakeoverNote(Meta.noteAfterTakeoverFailure(
+                        store.takeoverNote(), other,
+                        "Telegram did not let the app add Account " + other + " automatically "
+                        + "(privacy settings can block this). In Telegram with this account, open the TELEVAULT "
+                        + "channel, tap its name, then Administrators, and add the other account there."));
+            }
         });
     }
 
@@ -279,10 +309,15 @@ public final class Td {
         List<Item> out = new ArrayList<>();
         indexMessageId = 0; indexFileId = 0; indexLocalPath = "";
         oldIndexMessageIds.clear();
-        scanPage(0, cap, out, cb);
+        if (chatId == 0) { cb.run(out, "Channel not ready yet."); return; }
+        // Open the chat first so TDLib loads its history; reconciling
+        // against a not-yet-loaded channel is how a 146-file vault
+        // briefly reported "1 file" (31 Dec 2026).
+        send(new TdApi.OpenChat(chatId), r -> scanPage(0, cap, out, 0, cb));
     }
 
-    private void scanPage(long fromId, int cap, List<Item> out, ItemsCallback cb) {
+    private void scanPage(long fromId, int cap, List<Item> out, int seen,
+                          ItemsCallback cb) {
         if (chatId == 0) { cb.run(out, "Channel not ready yet."); return; }
         send(new TdApi.GetChatHistory(chatId, fromId, 0, 100, false), r -> {
             if (r instanceof TdApi.Error) { cb.run(out, errText((TdApi.Error) r)); return; }
@@ -308,8 +343,16 @@ public final class Td {
                 }
                 out.add(it);
             }
-            if (out.size() >= cap || ms.messages.length < 2) cb.run(out, null);
-            else scanPage(lastId, cap, out, cb);
+            int seenNow = seen + ms.messages.length;
+            // Keep paging while the channel says more history exists —
+            // a first page of a single message is a partial load, not
+            // the whole vault. Stop only at the cap, at the true end,
+            // or if paging stops advancing.
+            boolean more = out.size() < cap && lastId != 0 && lastId != fromId
+                    && seenNow < cap + 500
+                    && (ms.messages.length >= 2 || seenNow < ms.totalCount);
+            if (!more) cb.run(out, null);
+            else scanPage(lastId, cap, out, seenNow, cb);
         });
     }
 

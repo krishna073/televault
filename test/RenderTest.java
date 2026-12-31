@@ -1,7 +1,12 @@
 package com.krishna073.televault;
 
+import android.app.Notification;
+import android.content.ContentValues;
+import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.net.Uri;
+import android.provider.MediaStore;
 import android.view.View;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -22,7 +27,7 @@ import static org.junit.Assert.assertEquals;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, qualifiers = "w412dp-h915dp",
-        manifest = "/home/hatch/workspace/televault/.build/build7/AndroidManifest.xml",
+        manifest = "/home/hatch/workspace/televault/.build/build8/AndroidManifest.xml",
         resourceDir = "/home/hatch/workspace/televault/app/src/main/res")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class RenderTest {
@@ -322,5 +327,153 @@ public class RenderTest {
         assertEquals(117, a.items.size());
         assertTrue("needs attention live",
                 hasTextContaining(a.content, "1 file needs attention"));
+    }
+
+    /** v1.0.7: Krishna's exact 31 Dec numbers — 146 files (127 photos,
+     *  19 videos, 28 folders) on cold start, and a partial channel
+     *  reconciliation returning 1 file must never shrink the count. */
+    @Test public void coldStart146AndPartialScanNeverShrinks() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        new File(a.getFilesDir(), "index.tsv").delete();
+        a.store.saveIdentity(1, 111, "Krishna", "+8801712345678");
+        for (int i = 0; i < 146; i++) {
+            IndexStore.Entry e = new IndexStore.Entry();
+            boolean video = i >= 127;
+            e.name = video ? "clip-" + i + ".mp4" : "photo-" + i + ".jpg";
+            e.size = 200000 + i;
+            e.folder = "Folder" + (i % 28);
+            e.uploadDate = System.currentTimeMillis() / 1000 - i * 3600;
+            e.messageId = 20000 + i;
+            e.fileId = 30000 + i;
+            e.kind = video ? "video" : "photo";
+            e.hash = "hash" + i;
+            IndexStore.upsertOne(a, e);
+        }
+        a.items = new ArrayList<>();
+        a.store.saveCounts(1, 1, 0, System.currentTimeMillis()); // the bug's saved state
+        a.loadLocalIndexItems();
+        assertEquals(146, a.items.size());
+        a.screen = "home";
+        a.render();
+        ShadowLooper.idleMainLooper();
+        assertTrue("cold start total 146", hasText(a.content, "146"));
+        assertTrue("cold start photos 127", hasTextContaining(a.content, "127 items"));
+        assertTrue("cold start videos 19", hasTextContaining(a.content, "19 items"));
+
+        // Partial reconciliation: Telegram returns only 1 known file.
+        List<Td.Item> partial = new ArrayList<>();
+        partial.add(a.items.get(0));
+        a.items = MainActivity.unionItems(a.items, partial);
+        assertEquals("union keeps 146", 146, a.items.size());
+        a.applyItems();
+        assertEquals("saved counts never shrink", 146, a.store.counts()[0]);
+        a.render();
+        ShadowLooper.idleMainLooper();
+        assertTrue("home still 146 after partial scan", hasText(a.content, "146"));
+
+        // A genuinely new scanned file still joins the union.
+        Td.Item fresh = new Td.Item();
+        fresh.messageId = 99999; fresh.name = "fresh.jpg"; fresh.size = 123;
+        fresh.folder = "DCIM/Camera"; fresh.kind = "photo";
+        fresh.date = (int) (System.currentTimeMillis() / 1000);
+        List<Td.Item> oneFresh = new ArrayList<>();
+        oneFresh.add(fresh);
+        a.items = MainActivity.unionItems(a.items, oneFresh);
+        assertEquals(147, a.items.size());
+        shot(a, "test-render-home.png");
+    }
+
+    /** v1.0.7: notification tap opens the app; completion is not ongoing. */
+    @Test public void notificationTapOpensApp() {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        Notification done = BackupJob.buildNotification(a, "TeleVault: 72 file(s) backed up.", false);
+        assertNotNull("completion has tap action", done.contentIntent);
+        Intent saved = org.robolectric.Shadows.shadowOf(done.contentIntent).getSavedIntent();
+        assertNotNull(saved);
+        assertEquals(MainActivity.class.getName(), saved.getComponent().getClassName());
+        assertTrue("completion not ongoing",
+                (done.flags & Notification.FLAG_ONGOING_EVENT) == 0);
+        assertTrue("completion auto-cancels on tap",
+                (done.flags & Notification.FLAG_AUTO_CANCEL) != 0);
+        Notification progress = BackupJob.buildNotification(a, "Uploading photo.jpg", true);
+        assertNotNull("progress has tap action", progress.contentIntent);
+        assertTrue("progress is ongoing",
+                (progress.flags & Notification.FLAG_ONGOING_EVENT) != 0);
+    }
+
+    /** v1.0.7: after process death the queue refills on rescan up to
+     *  today's remaining allowance (28 done of 100 -> 72 queued of 80
+     *  waiting), and stops at the daily limit. */
+    @Test public void queueRefillsToRemainingAllowance() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        a.getSharedPreferences("televault", android.content.Context.MODE_PRIVATE)
+                .edit().clear().commit();
+        a.store = new Store(a);
+        org.robolectric.Shadows.shadowOf(a.getApplication()).grantPermissions(
+                android.Manifest.permission.READ_MEDIA_IMAGES,
+                android.Manifest.permission.READ_MEDIA_VIDEO);
+        a.store.setDailyLimitOn(true);
+        a.store.setDailyLimit(100);
+        for (int i = 0; i < 28; i++) a.store.recordUpload();
+        assertEquals(28, a.store.todayCount());
+
+        seedMediaCursor(a);
+        Uploader.Listener noop = new Uploader.Listener() {
+            @Override public void onProgress(String t, int p, int d, int total) {}
+            @Override public void onFinished(int ok, int failed, boolean cancelled) {}
+        };
+        Uploader up = new Uploader(a, null, a.store, noop);
+        AutoBackup.ScanResult r = AutoBackup.queueNewMedia(a, a.store, up, 100);
+        assertEquals("scan error empty: " + r.error, "", r.error);
+        assertEquals("80 waiting files seen as new", 80, r.newFiles);
+        assertEquals("queue refills to remaining allowance", 72, r.queued);
+        assertEquals(72, up.pending());
+
+        // At the daily limit a rescan queues nothing more.
+        seedMediaCursor(a);
+        for (int i = 0; i < 72; i++) a.store.recordUpload();
+        assertEquals(100, a.store.todayCount());
+        Uploader up2 = new Uploader(a, null, a.store, noop);
+        AutoBackup.ScanResult r2 = AutoBackup.queueNewMedia(a, a.store, up2, 100);
+        assertEquals("nothing queued at daily limit", 0, r2.queued);
+        assertTrue(r2.dailyLimitReached);
+    }
+
+    /** 80 waiting camera photos in a fake MediaStore (Robolectric's
+     *  shadow resolver returns no cursor for the Bundle query unless
+     *  one is registered). */
+    private void seedMediaCursor(MainActivity a) {
+        android.content.ContentResolver cr = a.getContentResolver();
+        org.robolectric.fakes.RoboCursor images = new org.robolectric.fakes.RoboCursor();
+        images.setColumnNames(java.util.Arrays.asList(
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_ADDED,
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                MediaStore.MediaColumns.BUCKET_DISPLAY_NAME));
+        Object[][] rows = new Object[80][];
+        for (int i = 0; i < 80; i++) {
+            rows[i] = new Object[]{i + 1, "seed-" + i + ".jpg", 1000,
+                    1700000000 + i, "DCIM/Camera", "Camera"};
+            Uri uri = android.content.ContentUris.withAppendedId(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI, i + 1);
+            org.robolectric.Shadows.shadowOf(cr).registerInputStreamSupplier(uri,
+                    () -> new java.io.ByteArrayInputStream(new byte[1000]));
+        }
+        images.setResults(rows);
+        org.robolectric.Shadows.shadowOf(cr).setCursor(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, images);
+        org.robolectric.fakes.RoboCursor videos = new org.robolectric.fakes.RoboCursor();
+        videos.setColumnNames(java.util.Arrays.asList(
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_ADDED,
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                MediaStore.MediaColumns.BUCKET_DISPLAY_NAME));
+        videos.setResults(new Object[0][]);
+        org.robolectric.Shadows.shadowOf(cr).setCursor(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI, videos);
     }
 }

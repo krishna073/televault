@@ -415,6 +415,57 @@ public class MetaTest {
         check(Meta.kindForName("doc.pdf").equals("file"), "kind file pdf");
         check(Meta.kindForName(null).equals("file"), "kind null safe");
 
+        // v1.0.7 honesty fixes (31 Dec 2026: 1 vs 146, 28/100 stuck,
+        // false takeover warning, dead notification tap)
+        check(Meta.partialScan(146, 1), "partial scan 1 of 146 detected");
+        check(Meta.partialScan(146, 72), "partial scan under half detected");
+        check(!Meta.partialScan(146, 146), "full scan not partial");
+        check(!Meta.partialScan(146, 100), "scan over half not partial");
+        check(!Meta.partialScan(5, 1), "tiny vault scan not partial");
+        check(Meta.isTakeoverSuccess(Meta.takeoverSuccessNote(2), 2),
+                "takeover success note recognised");
+        check(!Meta.isTakeoverSuccess(Meta.takeoverSuccessNote(2), 1),
+                "takeover success is per account");
+        check(Meta.noteAfterTakeoverFailure(Meta.takeoverSuccessNote(2), 2,
+                "Telegram did not let the app add Account 2")
+                .equals(Meta.takeoverSuccessNote(2)),
+                "failed re-add never overwrites takeover success");
+        check(Meta.noteAfterTakeoverFailure("", 2, "could not add")
+                .equals("could not add"),
+                "real takeover failure still reported");
+        check(Meta.shouldAutoRescan(true, true, true, false, false, false),
+                "rescan on open: auto on, Wi-Fi, allowance left");
+        check(!Meta.shouldAutoRescan(true, true, false, false, false, false),
+                "rescan blocked on metered when Wi-Fi only");
+        check(Meta.shouldAutoRescan(true, false, false, false, false, false),
+                "rescan allowed metered when Wi-Fi only off");
+        check(!Meta.shouldAutoRescan(false, true, true, false, false, false),
+                "rescan off when auto backup off");
+        check(!Meta.shouldAutoRescan(true, true, true, true, false, false),
+                "rescan stops at daily limit");
+        check(!Meta.shouldAutoRescan(true, true, true, false, true, false),
+                "rescan not doubled while scanning");
+        check(!Meta.shouldAutoRescan(true, true, true, false, false, true),
+                "rescan not doubled while other uploader runs");
+        check(Meta.homeStatus(true, false, true, false, 100, 72, "")
+                .equals("Backing up\u2026"), "home status uploading");
+        check(Meta.homeStatus(false, true, true, false, 100, 72, "")
+                .equals("Checking vault\u2026"), "home status checking");
+        check(Meta.homeStatus(false, false, true, false, 100, 0, "")
+                .equals("All backed up"),
+                "all backed up only when scan found nothing left");
+        check(Meta.homeStatus(false, false, true, false, 100, 72, "")
+                .equals("More to back up"),
+                "not all backed up while 72 remain (28/100 bug)");
+        check(Meta.homeStatus(false, false, true, true, 100, 72, "")
+                .equals("Daily limit reached"), "home status daily limit");
+        check(Meta.homeStatus(false, false, false, false, 100, 0, "")
+                .equals("Auto backup is off"), "home status auto off");
+        check(Meta.homeStatus(false, false, true, false, 0, 0, "")
+                .equals("Checking vault\u2026"), "home status before first scan");
+        check(Meta.homeStatus(false, false, true, false, 100, 0, "boom")
+                .equals("Backup needs a check"), "home status scan error honest");
+
         System.out.println("ALL " + passed + " TESTS PASSED");
     }
 }

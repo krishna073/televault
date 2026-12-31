@@ -462,6 +462,62 @@ public final class Meta {
         return Math.max(60_000L, c.getTimeInMillis() - nowMillis);
     }
 
+    // ---- v1.0.7 honesty fixes ----
+    /** A channel reconciliation that returns far fewer files than we
+     *  already know about is partial (history not loaded yet), never a
+     *  reason to shrink the vault count. */
+    public static boolean partialScan(int knownCount, int scannedCount) {
+        return knownCount >= 10 && scannedCount < knownCount / 2;
+    }
+
+    public static String takeoverSuccessNote(int other) {
+        return "Account " + other + " is an administrator of the TELEVAULT channel. "
+                + "If one account is lost, the other keeps full control of every file.";
+    }
+
+    public static boolean isTakeoverSuccess(String note, int other) {
+        return note != null && note.equals(takeoverSuccessNote(other));
+    }
+
+    /** A failed re-add attempt must never overwrite a known-good
+     *  takeover state: Account 2 already being admin is exactly why
+     *  Telegram rejects adding it again (31 Dec 2026 false warning). */
+    public static String noteAfterTakeoverFailure(String existing, int other,
+                                                  String failureNote) {
+        return isTakeoverSuccess(existing, other) ? existing : failureNote;
+    }
+
+    /** Should opening the app (or finishing a batch) rescan phone folders
+     *  and refill the upload queue? The queue is memory-only, so without
+     *  this a killed process silently stops the day's backup short of
+     *  the daily limit (28/100 on 31 Dec 2026). */
+    public static boolean shouldAutoRescan(boolean autoBackupOn, boolean wifiOnly,
+                                           boolean unmetered, boolean dailyLimitReached,
+                                           boolean scanAlreadyRunning,
+                                           boolean otherUploaderRunning) {
+        if (!autoBackupOn || scanAlreadyRunning || otherUploaderRunning) return false;
+        if (dailyLimitReached) return false;
+        return !wifiOnly || unmetered;
+    }
+
+    /** Honest Home status line. "All backed up" only when a real scan
+     *  found nothing left to upload — not merely because nothing is
+     *  uploading right now. */
+    public static String homeStatus(boolean uploading, boolean checking,
+                                    boolean autoBackupOn, boolean dailyLimitReached,
+                                    long lastScanAtSeconds, int lastScanNewFiles,
+                                    String lastScanError) {
+        if (uploading) return "Backing up\u2026";
+        if (checking) return "Checking vault\u2026";
+        if (!autoBackupOn) return "Auto backup is off";
+        if (lastScanAtSeconds <= 0) return "Checking vault\u2026";
+        if (lastScanError != null && !lastScanError.isEmpty())
+            return "Backup needs a check";
+        if (lastScanNewFiles <= 0) return "All backed up";
+        if (dailyLimitReached) return "Daily limit reached";
+        return "More to back up";
+    }
+
     static String enc(String s) {
         try { return java.net.URLEncoder.encode(s, "UTF-8"); }
         catch (Exception e) { return s; }
