@@ -38,15 +38,19 @@ public final class Uploader {
     private final Store store;
     private final Listener listener;
     private final ArrayDeque<Job> queue = new ArrayDeque<>();
+    /** Guards every queue access: scan threads add jobs while the main
+     *  thread polls them (v1.0.9 crash fix — unsynchronised deque
+     *  access from two threads can corrupt the queue or crash). */
+    private final Object queueLock = new Object();
     private final android.os.Handler handler =
             new android.os.Handler(android.os.Looper.getMainLooper());
     public boolean pausedDailyLimit = false;
-    private Job current;
+    private volatile Job current;
     private long currentMessageId = 0;
     private int currentFileId = 0;
     private int total = 0, ok = 0, failed = 0;
     private boolean cancelled = false;
-    public boolean running = false;
+    public volatile boolean running = false;
     // Stall watchdog state for the current job.
     private long lastProgressAt = 0;
     private String currentFailReason = "";
@@ -57,7 +61,7 @@ public final class Uploader {
     // One upload queue at a time in this process: the periodic BackupJob
     // and the in-app uploader must never run side by side (two TDLib
     // clients on one database, duplicate queueing, copy-cache clashes).
-    private static Uploader activeUploader = null;
+    private static volatile Uploader activeUploader = null;
     public static boolean isOtherRunning(Uploader me) {
         return activeUploader != null && activeUploader != me
                 && activeUploader.running;
@@ -71,15 +75,28 @@ public final class Uploader {
         this.td = td; this.store = store; this.listener = listener;
     }
 
-    public void add(Job j) { queue.add(j); total++; }
-    public int pending() { return queue.size() + (current != null ? 1 : 0); }
+    public void add(Job j) {
+        synchronized (queueLock) { queue.add(j); }
+        total++;
+    }
+    public int pending() {
+        synchronized (queueLock) {
+            return queue.size() + (current != null ? 1 : 0);
+        }
+    }
+    private boolean queueEmpty() {
+        synchronized (queueLock) { return queue.isEmpty(); }
+    }
 
     /** Media keys already queued/uploading, so a fresh scan never queues
      *  the same phone file twice while it waits its turn. */
     public java.util.Set<String> pendingMediaKeys() {
         java.util.Set<String> keys = new java.util.HashSet<>();
-        if (current != null && current.mediaKey != null) keys.add(current.mediaKey);
-        for (Job j : queue) if (j.mediaKey != null) keys.add(j.mediaKey);
+        Job cur = current;
+        if (cur != null && cur.mediaKey != null) keys.add(cur.mediaKey);
+        synchronized (queueLock) {
+            for (Job j : queue) if (j.mediaKey != null) keys.add(j.mediaKey);
+        }
         return keys;
     }
 
@@ -97,7 +114,7 @@ public final class Uploader {
         pausedDailyLimit = false;
         generation++;
         handler.removeCallbacksAndMessages(null);
-        queue.clear();
+        synchronized (queueLock) { queue.clear(); }
         if (current != null && currentMessageId != 0) {
             td.send(new TdApi.DeleteMessages(td.chatId, new long[]{currentMessageId}, true), r -> {});
         }
@@ -106,7 +123,7 @@ public final class Uploader {
 
     private void next() {
         if (cancelled) { finish(); return; }
-        if (!queue.isEmpty() && store.dailyLimitReached()) {
+        if (!queueEmpty() && store.dailyLimitReached()) {
             pausedDailyLimit = true;
             listener.onProgress("Daily limit reached — resumes tomorrow. Today: "
                     + store.todayCount() + " / " + store.dailyLimit(),
@@ -116,7 +133,7 @@ public final class Uploader {
             handler.postDelayed(() -> { if (running && pausedDailyLimit) start(); }, delay);
             return;
         }
-        current = queue.poll();
+        synchronized (queueLock) { current = queue.poll(); }
         if (current == null) { finish(); return; }
         currentMessageId = 0; currentFileId = 0;
         if (current.file == null || !current.file.exists()) {
@@ -285,7 +302,7 @@ public final class Uploader {
                     job.file == null ? 0 : job.file.length(), 0, 0);
             cleanup(job); // copy deleted; not marked done, listed for retry
         } else {
-            queue.add(job); // retry after the rest of the queue
+            synchronized (queueLock) { queue.add(job); } // retry after the rest
             listener.onProgress("No progress on " + Meta.shortName(job.name, 42)
                     + " — moving to the next file, will retry this one after.",
                     0, ok + failed, total);
@@ -305,7 +322,7 @@ public final class Uploader {
         Job retry = current;
         current = null;
         currentMessageId = 0; currentFileId = 0;
-        if (retry != null) queue.addFirst(retry);
+        if (retry != null) synchronized (queueLock) { queue.addFirst(retry); }
         listener.onProgress("Telegram asked to slow down. Pausing " + waitSeconds
                 + " seconds, then resuming automatically.", 0, ok + failed, total);
         handler.postDelayed(() -> { if (running && !cancelled) next(); },
@@ -355,7 +372,7 @@ public final class Uploader {
                 currentMessageId, currentFileId);
         cleanup(done);
         if (wasCancel || cancelled) finish();
-        else if (queue.isEmpty()) next();
+        else if (queueEmpty()) next();
         else handler.postDelayed(this::next, 1500); // gentle pacing between uploads
     }
 

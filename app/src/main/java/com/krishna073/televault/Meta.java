@@ -487,6 +487,11 @@ public final class Meta {
         return isTakeoverSuccess(existing, other) ? existing : failureNote;
     }
 
+    /** Krishna's rule (31 Dec 2026): auto upload starts 10 seconds after
+     *  entering the app, never the instant it opens. Manual actions and
+     *  batch-end refill are not delayed. */
+    public static final long AUTO_UPLOAD_DELAY_MS = 10_000L;
+
     /** Should opening the app (or finishing a batch) rescan phone folders
      *  and refill the upload queue? The queue is memory-only, so without
      *  this a killed process silently stops the day's backup short of

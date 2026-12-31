@@ -31,7 +31,7 @@ Target: Pixel 8 (arm64-v8a only in the APK).
 
 ## Build
 
-`./build-manual.sh 1.0.7 8` — manual javac + d8 + aapt2 (no Gradle).
+`./build-manual.sh 1.0.9 10` — manual javac + d8 + aapt2 (no Gradle).
 Signing key: `signing/televault.keystore` + `signing/pass.txt` — private,
 never deliver, reuse for every update.
 
@@ -54,7 +54,7 @@ never deliver, reuse for every update.
 
 ## Tests
 
-- `test/MetaTest.java` — 196 JVM checks: clean + legacy caption parsing,
+- `test/MetaTest.java` — 199 JVM checks: clean + legacy caption parsing,
   hidden index JSON round-trip/merge/throttle, dedupe keys, 2 GB limit,
   human sizes,
   phone masking, friendly errors, daily-limit logic, Asia/Dhaka date
@@ -91,7 +91,7 @@ never deliver, reuse for every update.
 `io.github.tdlib-android:core:0.1.7` from Maven Central, verify its
 SHA-256 is `806f46c3bb0a5dbb38282fd72ec1f89c72566f4f3363be2c6190e8814acb2a6b`,
 place it at `libs/core-0.1.7.aar`, then run
-`./build-manual.sh 1.0.7 8`. Signing keystore is private and not in git;
+`./build-manual.sh 1.0.9 10`. Signing keystore is private and not in git;
 a fresh clone must generate its own key (updates then will not install
 over Krishna's builds).
 
@@ -224,3 +224,33 @@ over Krishna's builds).
 - Notifications: tapping a backup notification opens the app (existing
   task to front); progress stays ongoing, completion/failure does not
   and dismisses on tap.
+
+## v1.0.8 (31 Dec 2026, versionCode 9)
+
+- Small About card at the bottom of Settings: "Developed by Krishna
+  Dhar" with a clickable facebook.com/krishnadhar002 link. Nothing else
+  changed.
+
+## v1.0.9 (31 Dec 2026, versionCode 10)
+
+- Crash fix: on Krishna's Pixel 8 the app intermittently closed the
+  moment it opened. Cause: the background channel-index merge read and
+  mutated the live vault list while a settled upload added to it on the
+  main thread (concurrent modification), an overlap v1.0.7's
+  rescan-on-open made likely. Now the live list is only touched on the
+  main thread: background threads merge a plain-record snapshot and
+  results are applied back on the main thread matched by identity
+  (message id, then name+size), never by position. The upload queue is
+  synchronised (scan threads add, main thread polls), silent rescan
+  never runs while the app's own uploader is running, and background
+  scan/merge failures surface as an honest scan error instead of
+  crashing the app.
+- Krishna's rule: auto upload starts 10 seconds after entering the
+  app, not instantly — the channel check and list merge settle first.
+  One timer at a time (re-entry/account switch replaces it); manual
+  backup/upload/retry stay immediate and cancel the timer; batch-end
+  refill is unchanged.
+- Tests: 199 JVM checks; 9 Robolectric tests including merge-while-
+  upload-settles race, 10-second delay (no scan before, scan after,
+  no stacked timers, manual immediate), no rescan while uploading,
+  and concurrent queue access. Home/Settings renders inspected.

@@ -114,8 +114,20 @@ public final class BackupJob extends JobService {
      *  the job ends with an honest completion notification. */
     private void scanAndStart(JobParameters params, Store store) {
         new Thread(() -> {
-            AutoBackup.ScanResult r =
-                    AutoBackup.queueNewMedia(BackupJob.this, store, uploader, 100);
+            AutoBackup.ScanResult r;
+            try {
+                r = AutoBackup.queueNewMedia(BackupJob.this, store, uploader, 100);
+            } catch (Exception e) {
+                // Background scan failure: honest note, clean finish,
+                // never a crash (v1.0.9).
+                String error = e.getClass().getSimpleName()
+                        + (e.getMessage() == null ? "" : ": " + e.getMessage());
+                store.setLastAutoScan(System.currentTimeMillis() / 1000);
+                store.saveLastScan(0, 0, 0, 0, error);
+                notifyUser("TeleVault auto backup check failed: " + error, false);
+                finish(params);
+                return;
+            }
             if (r.queued == 0) {
                 if (!r.error.isEmpty())
                     notifyUser("TeleVault auto backup: " + r.message(), false);

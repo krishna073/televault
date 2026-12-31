@@ -27,7 +27,7 @@ import static org.junit.Assert.assertEquals;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, qualifiers = "w412dp-h915dp",
-        manifest = "/home/hatch/workspace/televault/.build/build8/AndroidManifest.xml",
+        manifest = "/home/hatch/workspace/televault/.build/build10/AndroidManifest.xml",
         resourceDir = "/home/hatch/workspace/televault/app/src/main/res")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class RenderTest {
@@ -437,6 +437,176 @@ public class RenderTest {
         AutoBackup.ScanResult r2 = AutoBackup.queueNewMedia(a, a.store, up2, 100);
         assertEquals("nothing queued at daily limit", 0, r2.queued);
         assertTrue(r2.dailyLimitReached);
+    }
+
+    /** v1.0.9 crash race: an upload settles (new item at position 0)
+     *  while an index merge from an earlier snapshot is in flight.
+     *  Applying the merge must not crash, must not shift folders onto
+     *  the wrong files, and must leave the new item untouched. */
+    @Test public void mergeRaceSettledUploadSurvives() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        Td.Item one = new Td.Item();
+        one.messageId = 501; one.name = "a.jpg"; one.size = 10;
+        one.folder = "Camera"; one.kind = "photo";
+        Td.Item two = new Td.Item();
+        two.messageId = 502; two.name = "b.jpg"; two.size = 20;
+        two.folder = "Screenshots"; two.kind = "photo";
+        a.items = new ArrayList<>(java.util.Arrays.asList(one, two));
+
+        VaultIndex.Record idx1 = new VaultIndex.Record();
+        idx1.name = "a.jpg"; idx1.size = 10; idx1.messageId = 501;
+        idx1.folder = "DCIM/Camera"; idx1.mediaKey = "1|10|100";
+        VaultIndex.Record idx2 = new VaultIndex.Record();
+        idx2.name = "b.jpg"; idx2.size = 20; idx2.messageId = 502;
+        idx2.folder = "Pictures/Screenshots"; idx2.mediaKey = "2|20|100";
+        List<VaultIndex.Record> index = java.util.Arrays.asList(idx1, idx2);
+
+        // Snapshot taken on the main thread, as mergeIndexRecordsAsync does.
+        List<VaultIndex.Record> scanned =
+                MainActivity.recordsFromItems(new ArrayList<>(a.items));
+
+        // Upload settles mid-merge: new item lands at position 0.
+        Uploader.Job job = new Uploader.Job(
+                new File(a.getCacheDir(), "c.jpg"), "c.jpg", "DCIM/Camera");
+        job.mediaKey = "3|30|100";
+        a.handleJobSettled(true, job, 30, 503, 777);
+        assertEquals(3, a.items.size());
+        assertEquals("c.jpg", a.items.get(0).name);
+
+        List<VaultIndex.Record> merged = VaultIndex.merge(scanned, index);
+        MainActivity.applyMergedRecords(a.items, merged);
+        assertEquals("new item untouched", "DCIM/Camera", a.items.get(0).folder);
+        assertEquals("new item media key kept", "3|30|100", a.items.get(0).mediaKey);
+        assertEquals("a.jpg exact folder", "DCIM/Camera", one.folder);
+        assertEquals("a.jpg media key", "1|10|100", one.mediaKey);
+        assertEquals("b.jpg exact folder", "Pictures/Screenshots", two.folder);
+        assertEquals("b.jpg media key", "2|20|100", two.mediaKey);
+
+        // End-to-end async path: background merge, main-thread apply.
+        one.folder = "Camera";
+        a.mergeIndexRecordsAsync(index, () -> {});
+        long deadline = System.currentTimeMillis() + 5000;
+        while (!"DCIM/Camera".equals(one.folder)
+                && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50);
+            ShadowLooper.idleMainLooper();
+        }
+        assertEquals("async merge applied on main thread",
+                "DCIM/Camera", one.folder);
+        assertEquals(3, a.items.size());
+    }
+
+    private void armAutoBackup(MainActivity a) throws Exception {
+        // Clear any uploader leaked by an earlier test in this JVM.
+        java.lang.reflect.Field f = Uploader.class.getDeclaredField("activeUploader");
+        f.setAccessible(true);
+        f.set(null, null);
+        a.getSharedPreferences("televault", android.content.Context.MODE_PRIVATE)
+                .edit().clear().commit();
+        a.store = new Store(a);
+        a.store.setAutoBackup(true);
+        a.store.setWifiOnly(false);
+        org.robolectric.Shadows.shadowOf(a.getApplication()).grantPermissions(
+                android.Manifest.permission.READ_MEDIA_IMAGES,
+                android.Manifest.permission.READ_MEDIA_VIDEO);
+        a.td = new Td(a, a.store, 1, new Td.Listener() {
+            @Override public void onAuthState(org.drinkless.tdlib.TdApi.AuthorizationState s) {}
+            @Override public void onReady(long chatId) {}
+            @Override public void onChannelProblem(String m) {}
+            @Override public void onUpdate(org.drinkless.tdlib.TdApi.Update u) {}
+            @Override public void onError(String m) {}
+        });
+        a.td.chatId = 12345;
+        a.uploader = new Uploader(a, a.td, a.store, new Uploader.Listener() {
+            @Override public void onProgress(String t, int p, int d, int total) {}
+            @Override public void onFinished(int ok, int failed, boolean cancelled) {}
+        });
+        a.backupScanning = false;
+    }
+
+    /** Krishna's rule (31 Dec 2026): auto upload starts 10 seconds
+     *  after entering the app — not before — and re-entering does not
+     *  stack timers. Manual backup is still immediate. */
+    @Test public void autoUploadStartsAfter10Seconds() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        armAutoBackup(a);
+        a.store.setLastAutoScan(0);
+
+        a.scheduleAutoRescanOnEntry();
+        Runnable first = a.pendingAutoRescan;
+        assertNotNull(first);
+        a.scheduleAutoRescanOnEntry(); // re-entry replaces, never stacks
+        assertNotNull(a.pendingAutoRescan);
+        assertTrue("timer replaced", a.pendingAutoRescan != first);
+        assertTrue("no scan on entry", !a.backupScanning);
+
+        Robolectric.getForegroundThreadScheduler()
+                .advanceBy(9_999, java.util.concurrent.TimeUnit.MILLISECONDS);
+        ShadowLooper.idleMainLooper();
+        assertTrue("no auto scan before 10s", !a.backupScanning);
+        assertEquals("no scan recorded before 10s", 0, a.store.lastAutoScan());
+        assertNotNull("timer still armed at 9.999s", a.pendingAutoRescan);
+
+        Robolectric.getForegroundThreadScheduler()
+                .advanceBy(2, java.util.concurrent.TimeUnit.MILLISECONDS);
+        ShadowLooper.idleMainLooper();
+        assertTrue("timer fired at 10s", a.pendingAutoRescan == null);
+        long deadline = System.currentTimeMillis() + 5000;
+        while (a.store.lastAutoScan() == 0
+                && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50);
+            ShadowLooper.idleMainLooper();
+        }
+        assertTrue("auto scan ran after 10s", a.store.lastAutoScan() > 0);
+
+        // Manual backup now: immediate, and cancels the entry timer.
+        armAutoBackup(a);
+        a.scheduleAutoRescanOnEntry();
+        assertNotNull(a.pendingAutoRescan);
+        a.backupNow();
+        assertTrue("manual cancels entry timer", a.pendingAutoRescan == null);
+        assertTrue("manual scan starts immediately", a.backupScanning);
+    }
+
+    /** v1.0.9: no silent rescan while our own uploader is running;
+     *  batch end is what refills the queue. */
+    @Test public void noRescanWhileUploaderRunning() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        armAutoBackup(a);
+        a.uploader.running = true;
+        a.maybeAutoRescan();
+        assertTrue("no rescan while uploading", !a.backupScanning);
+        a.uploader.running = false;
+        a.maybeAutoRescan();
+        assertTrue("rescan allowed when idle", a.backupScanning);
+    }
+
+    /** v1.0.9: scan threads add jobs while the main thread reads the
+     *  queue — synchronised access must not corrupt or lose jobs. */
+    @Test public void uploaderQueueConcurrentAccess() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        Uploader up = new Uploader(a, null, new Store(a), new Uploader.Listener() {
+            @Override public void onProgress(String t, int p, int d, int total) {}
+            @Override public void onFinished(int ok, int failed, boolean cancelled) {}
+        });
+        Thread[] threads = new Thread[4];
+        for (int t = 0; t < threads.length; t++) {
+            final int base = t * 125;
+            threads[t] = new Thread(() -> {
+                for (int i = 0; i < 125; i++) {
+                    Uploader.Job j = new Uploader.Job(null,
+                            "f" + (base + i) + ".jpg", "DCIM/Camera");
+                    j.mediaKey = (base + i) + "|1|1";
+                    up.add(j);
+                    up.pending();
+                    up.pendingMediaKeys();
+                }
+            });
+        }
+        for (Thread t : threads) t.start();
+        for (Thread t : threads) t.join();
+        assertEquals(500, up.pending());
+        assertEquals(500, up.pendingMediaKeys().size());
     }
 
     /** 80 waiting camera photos in a fake MediaStore (Robolectric's

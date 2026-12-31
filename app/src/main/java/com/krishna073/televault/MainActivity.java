@@ -95,7 +95,7 @@ public final class MainActivity extends Activity {
             String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (v != null && !v.isEmpty()) return v;
         } catch (Exception ignored) {}
-        return "1.0.7";
+        return "1.0.9";
     }
     long appVersionCode() {
         try {
@@ -112,6 +112,28 @@ public final class MainActivity extends Activity {
             new android.os.Handler(android.os.Looper.getMainLooper());
     boolean liveRenderPending = false;
     long lastAutoRefreshAt = 0;
+    /** Krishna's rule (31 Dec 2026): auto upload starts 10 seconds after
+     *  entering the app, never the instant it opens — the channel check
+     *  and list merge get time to settle first. One timer at a time:
+     *  leaving/re-entering or switching account replaces it, and any
+     *  manual upload action cancels it (manual is always immediate). */
+    Runnable pendingAutoRescan = null;
+
+    void scheduleAutoRescanOnEntry() {
+        cancelPendingAutoRescan();
+        pendingAutoRescan = () -> {
+            pendingAutoRescan = null;
+            maybeAutoRescan();
+        };
+        liveHandler.postDelayed(pendingAutoRescan, Meta.AUTO_UPLOAD_DELAY_MS);
+    }
+
+    void cancelPendingAutoRescan() {
+        if (pendingAutoRescan != null) {
+            liveHandler.removeCallbacks(pendingAutoRescan);
+            pendingAutoRescan = null;
+        }
+    }
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -146,6 +168,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        cancelPendingAutoRescan();
         if (td != null) td.close();
         super.onDestroy();
     }
@@ -337,6 +360,7 @@ public final class MainActivity extends Activity {
 
     // ---------- TDLib lifecycle ----------
     void startTd(int slot) {
+        cancelPendingAutoRescan(); // re-entry/account switch re-arms one timer
         if (td != null) td.close();
         uploader = null;
         loadLocalIndexItems();
@@ -371,7 +395,9 @@ public final class MainActivity extends Activity {
                 // mid-day, reopening must rescan and refill it up to
                 // today's remaining allowance, or the day silently
                 // stops short of the limit (28/100, 31 Dec 2026).
-                maybeAutoRescan();
+                // Krishna's rule: that auto upload starts 10 seconds
+                // after entering, not instantly (31 Dec 2026).
+                scheduleAutoRescanOnEntry();
             }
             @Override public void onChannelProblem(String message) {
                 screen = "problem"; problemMsg = message; render();
@@ -719,15 +745,30 @@ public final class MainActivity extends Activity {
             // keys clean captions no longer carry), then fetch a newer
             // index from the channel if there is one. This is what makes
             // second-account takeover see everything exactly.
+            // Thread rule (v1.0.9 crash fix): the live items list is
+            // only ever touched on the main thread. Background threads
+            // read files and merge plain records; results are applied
+            // back on the main thread, matched by identity — a settled
+            // upload landing mid-merge can no longer crash the app.
+            Runnable afterMerge = () -> {
+                applyItems();
+                maybeFetchChannelIndex();
+                // First index ever: publish one covering legacy files.
+                if (td != null && td.indexMessageId == 0 && !items.isEmpty())
+                    ChannelIndexSync.maybeSync(this, td, store, null);
+            };
             new Thread(() -> {
-                List<VaultIndex.Record> cached = readLocalIndex();
-                if (!cached.isEmpty()) mergeIndexRecords(cached);
+                List<VaultIndex.Record> cached;
+                try {
+                    cached = readLocalIndex();
+                } catch (Exception e) {
+                    cached = new ArrayList<>();
+                }
+                final List<VaultIndex.Record> records = cached;
                 runOnUiThread(() -> {
-                    applyItems();
-                    maybeFetchChannelIndex();
-                    // First index ever: publish one covering legacy files.
-                    if (td != null && td.indexMessageId == 0 && !items.isEmpty())
-                        ChannelIndexSync.maybeSync(this, td, store, null);
+                    if (!records.isEmpty())
+                        mergeIndexRecordsAsync(records, afterMerge);
+                    else afterMerge.run();
                 });
             }).start();
         });
@@ -909,9 +950,13 @@ public final class MainActivity extends Activity {
         } catch (Exception e) { return new ArrayList<>(); }
     }
 
-    void mergeIndexRecords(List<VaultIndex.Record> records) {
+    /** Plain-record snapshot of the vault list. Main thread only: this
+     *  is the one place background merging reads item state from, and
+     *  it reads a copy, never the live list. */
+    static List<VaultIndex.Record> recordsFromItems(List<Td.Item> snapshot) {
         List<VaultIndex.Record> scanned = new ArrayList<>();
-        for (Td.Item it : items) {
+        if (snapshot == null) return scanned;
+        for (Td.Item it : snapshot) {
             VaultIndex.Record r = new VaultIndex.Record();
             r.name = it.name; r.folder = it.folder; r.size = it.size;
             r.hash = it.hash; r.sourceId = it.sourceId;
@@ -920,14 +965,58 @@ public final class MainActivity extends Activity {
             r.fileId = it.fileId; r.kind = it.kind; r.mime = it.mime;
             scanned.add(r);
         }
-        List<VaultIndex.Record> merged = VaultIndex.merge(scanned, records);
-        for (int i = 0; i < items.size() && i < merged.size(); i++) {
-            Td.Item it = items.get(i);
-            VaultIndex.Record r = merged.get(i);
+        return scanned;
+    }
+
+    /** Apply merged records to the current list, matched by message id
+     *  then name+size — never by position. If an upload settled while
+     *  the merge ran, its new item simply has no record yet and is
+     *  left untouched; nothing shifts onto the wrong file. Main
+     *  thread only. */
+    static void applyMergedRecords(List<Td.Item> current,
+                                   List<VaultIndex.Record> merged) {
+        if (current == null || merged == null) return;
+        Map<Long, VaultIndex.Record> byMsg = new HashMap<>();
+        Map<String, VaultIndex.Record> byKey = new HashMap<>();
+        for (VaultIndex.Record r : merged) {
+            if (r.messageId != 0) byMsg.put(r.messageId, r);
+            byKey.put(Meta.dedupeKey(r.name, r.size), r);
+        }
+        for (Td.Item it : current) {
+            VaultIndex.Record r = it.messageId != 0 ? byMsg.get(it.messageId) : null;
+            if (r == null) r = byKey.get(Meta.dedupeKey(it.name, it.size));
+            if (r == null) continue;
             it.folder = r.folder; it.hash = r.hash;
             it.sourceId = r.sourceId; it.mediaKey = r.mediaKey;
             if (it.name == null || it.name.isEmpty()) it.name = r.name;
         }
+    }
+
+    /** Merge index records off the main thread without ever touching
+     *  the live list there: snapshot on the main thread, merge plain
+     *  records in the background, apply back on the main thread.
+     *  A background failure is reported honestly, never a crash. */
+    void mergeIndexRecordsAsync(List<VaultIndex.Record> records, Runnable after) {
+        final List<VaultIndex.Record> scanned =
+                recordsFromItems(new ArrayList<>(items));
+        new Thread(() -> {
+            List<VaultIndex.Record> merged = null;
+            String error = null;
+            try {
+                merged = VaultIndex.merge(scanned, records);
+            } catch (Exception e) {
+                error = e.getClass().getSimpleName()
+                        + (e.getMessage() == null ? "" : ": " + e.getMessage());
+            }
+            final List<VaultIndex.Record> result = merged;
+            final String mergeError = error;
+            runOnUiThread(() -> {
+                if (result != null) applyMergedRecords(items, result);
+                else if (mergeError != null)
+                    toast("Vault check could not finish: " + mergeError);
+                if (after != null) after.run();
+            });
+        }).start();
     }
 
     void maybeFetchChannelIndex() {
@@ -961,10 +1050,13 @@ public final class MainActivity extends Activity {
                 try (java.io.FileOutputStream out = new java.io.FileOutputStream(local)) {
                     out.write(bytes);
                 }
-                mergeIndexRecords(records);
-                store.setMergedIndexMessageId(messageId);
-                store.setIndexMessageId(messageId);
-                runOnUiThread(this::applyItems);
+                // Merge on the snapshot/main-thread path (v1.0.9):
+                // background threads never touch the live list.
+                runOnUiThread(() -> {
+                    store.setMergedIndexMessageId(messageId);
+                    store.setIndexMessageId(messageId);
+                    mergeIndexRecordsAsync(records, this::applyItems);
+                });
             } catch (Exception ignored) {}
         }).start();
     }
@@ -2069,6 +2161,7 @@ public final class MainActivity extends Activity {
                     + store.todayCount() + " / " + store.dailyLimit());
             return;
         }
+        cancelPendingAutoRescan(); // manual retry is immediate
         toast("Retrying failed files\u2026");
         new Thread(() -> {
             int queued = 0;
@@ -2261,6 +2354,26 @@ public final class MainActivity extends Activity {
         logout.setOnClickListener(v -> confirmLogout());
         space(16);
         add(tv("TELEVAULT · Version " + appVersion(), 12, MUTED, false));
+        space(14);
+
+        LinearLayout about = card();
+        about.setPadding(dp(12), dp(10), dp(12), dp(10));
+        about.addView(tv("About", 11, SKY, true));
+        TextView dev = tv("Developed by Krishna Dhar", 12, TEXT, false);
+        dev.setPadding(0, dp(3), 0, 0);
+        about.addView(dev);
+        TextView fb = tv("facebook.com/krishnadhar002", 11, SKY, false);
+        fb.setPadding(0, dp(2), 0, 0);
+        fb.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW,
+                        Uri.parse("https://facebook.com/krishnadhar002")));
+            } catch (Exception e) {
+                toast("Could not open the link.");
+            }
+        });
+        about.addView(fb);
+        add(about); fullWidth(about, 0);
     }
 
     interface ToggleListener { void onChange(boolean v); }
@@ -2291,9 +2404,12 @@ public final class MainActivity extends Activity {
      *  those. Respects auto-backup, Wi-Fi-only and the daily limit. */
     void maybeAutoRescan() {
         if (td == null || td.chatId == 0 || uploader == null) return;
+        // Never silent-rescan while our own uploader is already running
+        // (batch end rescans anyway) or another uploader holds the queue.
         if (!Meta.shouldAutoRescan(store.autoBackup(), store.wifiOnly(),
                 AutoBackup.isUnmetered(this), store.dailyLimitReached(),
-                backupScanning, Uploader.isOtherRunning(uploader))) return;
+                backupScanning,
+                uploader.running || Uploader.isOtherRunning(uploader))) return;
         if (AutoBackup.permissionState(this) == 0) return;
         backupNow(true);
     }
@@ -2318,17 +2434,37 @@ public final class MainActivity extends Activity {
             return;
         }
         if (!silent) {
+            // Manual means now: the 10-second entry timer is moot.
+            cancelPendingAutoRescan();
             requestMediaPermissions();
             toast("Checking all folders…");
         }
         backupScanning = true;
         scheduleLiveRender();
         new Thread(() -> {
-            AutoBackup.ScanResult r = AutoBackup.queueNewMedia(this, store, uploader, 100);
+            AutoBackup.ScanResult r = null;
+            String scanError = null;
+            try {
+                r = AutoBackup.queueNewMedia(this, store, uploader, 100);
+            } catch (Exception e) {
+                // A background scan failure must never crash the app;
+                // it surfaces as an honest scan error instead.
+                scanError = e.getClass().getSimpleName()
+                        + (e.getMessage() == null ? "" : ": " + e.getMessage());
+            }
+            final AutoBackup.ScanResult result = r;
+            final String error = scanError;
             runOnUiThread(() -> {
                 backupScanning = false;
-                if (!silent) toast(r.message());
-                if (r.queued > 0) {
+                if (error != null) {
+                    store.setLastAutoScan(System.currentTimeMillis() / 1000);
+                    store.saveLastScan(0, 0, 0, 0, error);
+                    if (!silent) toast("Backup check failed: " + error);
+                    renderPreservingScroll();
+                    return;
+                }
+                if (!silent) toast(result.message());
+                if (result.queued > 0) {
                     if (!silent) screen = "home";
                     renderPreservingScroll();
                     uploader.start();
@@ -2376,6 +2512,7 @@ public final class MainActivity extends Activity {
     // ---------- manual upload ----------
     void pickFiles() {
         if (td == null || td.chatId == 0) { toast("Wait until the vault is ready."); return; }
+        cancelPendingAutoRescan(); // manual upload is immediate
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");

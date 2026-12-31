@@ -466,6 +466,32 @@ public class MetaTest {
         check(Meta.homeStatus(false, false, true, false, 100, 0, "boom")
                 .equals("Backup needs a check"), "home status scan error honest");
 
+        // v1.0.9 crash fix + Krishna's 10-second rule (31 Dec 2026:
+        // "auto upload starts 10 seconds after entering the app")
+        check(Meta.AUTO_UPLOAD_DELAY_MS == 10_000L,
+                "auto upload delay is exactly 10 seconds");
+        check(!Meta.shouldAutoRescan(true, true, true, false, false, true),
+                "no silent rescan while an uploader is running");
+        // Merge race, pure-record half: merging a snapshot taken before
+        // a new upload settled must not lose or shift existing records.
+        VaultIndex.Record snap1 = new VaultIndex.Record();
+        snap1.name = "a.jpg"; snap1.folder = "Camera"; snap1.size = 10;
+        snap1.messageId = 501;
+        VaultIndex.Record snap2 = new VaultIndex.Record();
+        snap2.name = "b.jpg"; snap2.folder = "Screenshots"; snap2.size = 20;
+        snap2.messageId = 502;
+        VaultIndex.Record idx1 = VaultIndex.copy(snap1);
+        idx1.folder = "DCIM/Camera"; idx1.mediaKey = "1|10|100";
+        VaultIndex.Record idx2 = VaultIndex.copy(snap2);
+        idx2.folder = "Pictures/Screenshots"; idx2.mediaKey = "2|20|100";
+        java.util.List<VaultIndex.Record> raceMerged = VaultIndex.merge(
+                java.util.Arrays.asList(snap1, snap2),
+                java.util.Arrays.asList(idx1, idx2));
+        check(raceMerged.size() == 2
+                && raceMerged.get(0).folder.equals("DCIM/Camera")
+                && raceMerged.get(1).folder.equals("Pictures/Screenshots"),
+                "snapshot merge keeps exact folders per file");
+
         System.out.println("ALL " + passed + " TESTS PASSED");
     }
 }
