@@ -31,7 +31,7 @@ Target: Pixel 8 (arm64-v8a only in the APK).
 
 ## Build
 
-`./build-manual.sh 1.0.11 12` — manual javac + d8 + aapt2 (no Gradle).
+`./build-manual.sh 1.0.12 13` — manual javac + d8 + aapt2 (no Gradle).
 Signing key: `signing/televault.keystore` + `signing/pass.txt` — private,
 never deliver, reuse for every update.
 
@@ -54,7 +54,7 @@ never deliver, reuse for every update.
 
 ## Tests
 
-- `test/MetaTest.java` — 209 JVM checks: clean + legacy caption parsing,
+- `test/MetaTest.java` — 229 JVM checks: clean + legacy caption parsing,
   hidden index JSON round-trip/merge/throttle, dedupe keys, 2 GB limit,
   human sizes,
   phone masking, friendly errors, daily-limit logic, Asia/Dhaka date
@@ -91,7 +91,7 @@ never deliver, reuse for every update.
 `io.github.tdlib-android:core:0.1.7` from Maven Central, verify its
 SHA-256 is `806f46c3bb0a5dbb38282fd72ec1f89c72566f4f3363be2c6190e8814acb2a6b`,
 place it at `libs/core-0.1.7.aar`, then run
-`./build-manual.sh 1.0.11 12`. Signing keystore is private and not in git;
+`./build-manual.sh 1.0.12 13`. Signing keystore is private and not in git;
 a fresh clone must generate its own key (updates then will not install
 over Krishna's builds).
 
@@ -297,7 +297,37 @@ over Krishna's builds).
   uploading (stops on finish/cancel/daily-limit pause), Wi-Fi-only
   and daily limit still enforced. Safe-Home startup, 10-second
   entry delay, design and English UI unchanged.
-- Tests: 209 JVM checks; 14 Robolectric tests including listener
+- Tests: 229 JVM checks; 14 Robolectric tests including listener
   exception not killing the queue, second stall skipping to Needs
   attention, and foreground-service notification. Home/Settings
   renders inspected; Settings shows version 1.0.11.
+
+## v1.0.12 (1 Jan 2027, versionCode 13)
+
+- Reconnect fix: v1.0.11 detected a dead connection honestly but
+  its reconnect opened a new TDLib client before the old one had
+  closed; the two fought over one database, the old client's late
+  updates corrupted the new client's state, and "reconnecting…"
+  ran 7+ minutes with no progress (212 files, Today 47/100, while
+  the Telegram app itself worked after a Wi-Fi-to-LTE switch).
+  Now recovery is a bounded ladder: soft probe (SetNetworkType +
+  real request, requiring Telegram's own connection state ready),
+  then proper close-then-open restarts (wait for
+  AuthorizationStateClosed, per-client generation identity so late
+  updates/callbacks from a replaced client cannot touch the new
+  one, slot-level close coordination across reconnect/account
+  switch/BackupJob), verified by probe before uploads resume;
+  after that an honest pause ("Connection could not be restored —
+  uploads paused, will retry automatically") with files staying
+  queued and periodic retry — never infinite reconnecting.
+  Status shows attempt/phase/elapsed for screenshots. A stalled
+  file's pending message is reconciled before resend (settled as
+  success if it really sent, deleted otherwise) so recovery cannot
+  duplicate files. Network switches are told to TDLib via
+  SetNetworkType; Wi-Fi-only pauses uploads honestly on mobile
+  data and resumes when Wi-Fi returns. Safe-Home, 10-second entry
+  delay, daily limit, foreground service, design and English UI
+  unchanged.
+- Tests: 229 JVM checks; 15 Robolectric tests including the full
+  recovery ladder pausing honestly with the file still queued.
+  Home/Settings renders inspected; Settings shows version 1.0.12.

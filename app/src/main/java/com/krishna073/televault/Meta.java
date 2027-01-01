@@ -554,6 +554,71 @@ public final class Meta {
         return "More to back up";
     }
 
+    // ---- Connection recovery (v1.0.12) ----
+    // v1.0.11 detected a dead connection honestly but its reconnect
+    // opened a new TDLib client before the old one had closed, so the
+    // two fought over one database and "reconnecting…" ran forever
+    // (7+ minutes, 1 Jan 2027). Recovery is now a bounded ladder:
+    // soft probe, proper close-then-open restart (twice), then an
+    // honest pause with periodic retry. Files stay queued throughout.
+    public static final int RECOVERY_SOFT = 1;    // SetNetworkType + probe
+    public static final int RECOVERY_RESTART = 2; // close fully, then reopen
+    public static final int RECOVERY_PAUSE = 3;   // honest pause, retry later
+    public static final int MAX_RECOVERY_ATTEMPTS = 3;
+    public static final long RECOVERY_PAUSE_RETRY_MS = 5 * 60_000L;
+    public static final long PROBE_TIMEOUT_MS = 20_000L;
+    public static final long RESTART_READY_TIMEOUT_MS = 60_000L;
+    public static final String CONNECTION_PAUSED_TEXT =
+            "Connection could not be restored \u2014 uploads paused, "
+            + "will retry automatically.";
+
+    /** What recovery attempt N (1-based) should do. */
+    public static int recoveryAction(int attempt) {
+        if (attempt <= 1) return RECOVERY_SOFT;
+        if (attempt <= MAX_RECOVERY_ATTEMPTS) return RECOVERY_RESTART;
+        return RECOVERY_PAUSE;
+    }
+
+    /** Screenshot-readable recovery status: step + elapsed, so one
+     *  screenshot shows exactly where recovery is stuck. */
+    public static String reconnectStatusText(int attempt, String phase,
+                                             long elapsedMs) {
+        return "Reconnecting\u2026 attempt " + Math.max(1, attempt)
+                + ", " + phase + " (" + stallElapsedText(elapsedMs) + ")";
+    }
+
+    /** Only the current TDLib client's updates may touch app state.
+     *  A closing client's late AuthorizationStateClosed /
+     *  WaitTdlibParameters once corrupted the new client's state and
+     *  left ready=false forever (v1.0.11 field failure). */
+    public static boolean acceptGeneration(int updateGeneration,
+                                           int currentGeneration) {
+        return updateGeneration == currentGeneration && currentGeneration > 0;
+    }
+
+    // Network kinds told to TDLib via SetNetworkType.
+    public static final int NET_NONE = 0;
+    public static final int NET_WIFI = 1;
+    public static final int NET_MOBILE = 2;
+    public static final int NET_OTHER = 3;
+
+    public static int networkKind(boolean hasNetwork, boolean wifi,
+                                  boolean mobile) {
+        if (!hasNetwork) return NET_NONE;
+        if (wifi) return NET_WIFI;
+        if (mobile) return NET_MOBILE;
+        return NET_OTHER;
+    }
+
+    /** Wi-Fi-only uploads must pause honestly on metered data instead
+     *  of silently uploading over LTE after a network switch. */
+    public static boolean wifiOnlyBlocks(boolean wifiOnly, boolean unmetered) {
+        return wifiOnly && !unmetered;
+    }
+
+    public static final String WIFI_PAUSED_TEXT =
+            "Wi-Fi only is on \u2014 uploads paused until Wi-Fi returns.";
+
     static String enc(String s) {
         try { return java.net.URLEncoder.encode(s, "UTF-8"); }
         catch (Exception e) { return s; }

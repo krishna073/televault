@@ -61,8 +61,22 @@ public final class Uploader {
     // progress/success between them mean the connection is dead.
     private int consecutiveStalls = 0;
     private long stallSinceAt = 0;      // first no-progress moment
-    private long lastReconnectAt = 0;
     private long waitingSinceAt = 0;    // waiting for reconnect auth
+    // Bounded recovery ladder (v1.0.12): soft probe -> proper
+    // close-then-open restart -> honest pause with periodic retry.
+    // v1.0.11's reconnect wedged forever; this must never do that.
+    private int recoveryAttempt = 0;
+    private boolean recovering = false;
+    private String recoveryPhase = "";
+    private boolean pausedConnection = false;
+    private boolean pausedWifi = false;
+    private boolean recoveryTickerRunning = false;
+    /** A stalled file's pending Telegram message, to reconcile
+     *  before resending so recovery cannot create a duplicate. */
+    private long pendingCleanupMessageId = 0;
+    private long pendingCleanupChatId = 0;
+    private Job pendingCleanupJob = null;
+    private android.net.ConnectivityManager.NetworkCallback networkCallback;
 
     // Listener callbacks must never kill the queue: an exception in
     // UI/notification code once left running=true with nothing ever
@@ -87,6 +101,67 @@ public final class Uploader {
     private void noteProgressMade() {
         consecutiveStalls = 0;
         stallSinceAt = 0;
+        recoveryAttempt = 0;
+    }
+
+    private boolean wifiBlocks() {
+        return Meta.wifiOnlyBlocks(store.wifiOnly(),
+                AutoBackup.isUnmetered(ctx));
+    }
+
+    private void recoveryStatus() {
+        long elapsed = stallSinceAt > 0
+                ? System.currentTimeMillis() - stallSinceAt : 0;
+        safeProgress(Meta.reconnectStatusText(
+                recoveryAttempt, recoveryPhase, elapsed),
+                0, ok + failed, total);
+    }
+
+    /** Watch network switches while the queue runs: tell TDLib the
+     *  new network kind at once, and resume promptly when Wi-Fi
+     *  returns during a Wi-Fi-only pause (v1.0.12). */
+    private void registerNetworkCallback() {
+        if (networkCallback != null) return;
+        try {
+            android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager) ctx.getSystemService(
+                            android.content.Context.CONNECTIVITY_SERVICE);
+            networkCallback =
+                    new android.net.ConnectivityManager.NetworkCallback() {
+                        @Override public void onAvailable(
+                                android.net.Network n) { onNetworkChanged(); }
+                        @Override public void onLost(
+                                android.net.Network n) { onNetworkChanged(); }
+                        @Override public void onCapabilitiesChanged(
+                                android.net.Network n,
+                                android.net.NetworkCapabilities c) {
+                            onNetworkChanged();
+                        }
+                    };
+            cm.registerDefaultNetworkCallback(networkCallback);
+        } catch (Throwable ignored) { networkCallback = null; }
+    }
+
+    private void onNetworkChanged() {
+        handler.post(() -> {
+            if (td != null) td.setNetworkType(AutoBackup.networkKind(ctx));
+            if (running && !cancelled && pausedWifi && !wifiBlocks()) {
+                pausedWifi = false;
+                if (recoveryAttempt > 0) beginRecovery();
+                else next();
+            }
+        });
+    }
+
+    private void unregisterNetworkCallback() {
+        if (networkCallback == null) return;
+        try {
+            android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager) ctx.getSystemService(
+                            android.content.Context.CONNECTIVITY_SERVICE);
+            cm.unregisterNetworkCallback(networkCallback);
+        } catch (Throwable ignored) {}
+        networkCallback = null;
     }
 
     // One upload queue at a time in this process: the periodic BackupJob
@@ -132,11 +207,18 @@ public final class Uploader {
     }
 
     public void start() {
-        if (running && !pausedDailyLimit) return;
+        if (running && !pausedDailyLimit && !pausedConnection) return;
         activeUploader = this;
         running = true;
         cancelled = false;
         pausedDailyLimit = false;
+        if (pausedConnection) {
+            // Manual/start again after an honest pause: fresh ladder.
+            pausedConnection = false;
+            recoveryAttempt = 0;
+        }
+        if (td != null) td.setNetworkType(AutoBackup.networkKind(ctx));
+        registerNetworkCallback();
         // Keep the process alive with the screen off / app in
         // background while the queue runs (v1.0.11).
         UploadService.start(ctx, "Backing up…");
@@ -146,6 +228,10 @@ public final class Uploader {
     public void cancel() {
         cancelled = true;
         pausedDailyLimit = false;
+        pausedConnection = false;
+        pausedWifi = false;
+        recovering = false;
+        unregisterNetworkCallback();
         generation++;
         handler.removeCallbacksAndMessages(null);
         synchronized (queueLock) { queue.clear(); }
@@ -157,22 +243,50 @@ public final class Uploader {
 
     private void next() {
         if (cancelled) { finish(); return; }
+        // Recovery ladder in flight: callbacks drive the steps; this
+        // ticker only keeps the honest status/elapsed fresh.
+        if (recovering) {
+            recoveryStatus();
+            if (!recoveryTickerRunning) {
+                recoveryTickerRunning = true;
+                handler.postDelayed(() -> {
+                    recoveryTickerRunning = false;
+                    if (running && !cancelled) next();
+                }, 5_000);
+            }
+            return;
+        }
+        if (pausedConnection) {
+            safeProgress(Meta.CONNECTION_PAUSED_TEXT, 0, ok + failed, total);
+            return; // periodic retry timer resumes the ladder
+        }
+        // Wi-Fi-only: a switch to mobile data pauses uploads honestly
+        // instead of silently spending Krishna's mobile data.
+        if (!queueEmpty() && wifiBlocks()) {
+            pausedWifi = true;
+            safeProgress(Meta.WIFI_PAUSED_TEXT, 0, ok + failed, total);
+            handler.postDelayed(() -> { if (running && !cancelled) next(); },
+                    15_000);
+            return;
+        }
+        if (pausedWifi) {
+            pausedWifi = false;
+            if (td != null) td.setNetworkType(AutoBackup.networkKind(ctx));
+            if (recoveryAttempt > 0) { beginRecovery(); return; }
+        }
         // After a connection restart, auth/channel take a few seconds:
         // wait honestly instead of failing files into Needs attention.
+        // Waiting over a minute with files queued means the connection
+        // is not coming back by itself: enter the recovery ladder.
         if (td != null && !queueEmpty() && (!td.ready || td.chatId == 0)) {
             long now = System.currentTimeMillis();
             if (waitingSinceAt == 0) waitingSinceAt = now;
             long waited = now - waitingSinceAt;
-            safeProgress("Connection lost — reconnecting… (no progress for "
-                    + Meta.stallElapsedText(
-                            stallSinceAt > 0 ? now - stallSinceAt : waited)
-                    + ")", 0, ok + failed, total);
-            if (waited > 180_000
-                    && Meta.shouldReconnect(Meta.CONNECTION_DEAD_STALLS,
-                            lastReconnectAt, now)) {
-                lastReconnectAt = now;
-                try { td.reconnect(); } catch (Throwable ignored) {}
-            }
+            if (stallSinceAt == 0) stallSinceAt = waitingSinceAt;
+            if (waited > 60_000) { beginRecovery(); return; }
+            safeProgress(Meta.reconnectStatusText(
+                    Math.max(1, recoveryAttempt), "waiting for Telegram",
+                    now - stallSinceAt), 0, ok + failed, total);
             handler.postDelayed(() -> { if (running && !cancelled) next(); },
                     5_000);
             return;
@@ -209,13 +323,34 @@ public final class Uploader {
             safeSettled(false, big, bigSize, 0, 0);
             cleanup(big); next(); return;
         }
+        // A stalled attempt may have left a pending Telegram message.
+        // Reconcile it before resending so recovery never duplicates
+        // a file in the channel (v1.0.12).
+        if (pendingCleanupMessageId != 0
+                && pendingCleanupJob == current) {
+            reconcilePending(current);
+            return;
+        }
+        if (pendingCleanupMessageId != 0) {
+            // Belongs to a file already skipped to Needs attention:
+            // its delete was already attempted; never settle this
+            // different job against that old message.
+            pendingCleanupMessageId = 0;
+            pendingCleanupChatId = 0;
+            pendingCleanupJob = null;
+        }
+        sendJob(current);
+    }
+
+    private void sendJob(Job toSend) {
+        current = toSend;
         safeProgress("Uploading " + Meta.shortName(current.name, 42)
                 + " (" + Meta.humanSize(current.file.length()) + ") …",
                 0, ok + failed, total);
         lastProgressAt = System.currentTimeMillis();
         lastUploaded = 0;
         final int gen = ++generation;
-        final Job job = current;
+        final Job job = current; // same job, captured for stale checks
         handler.removeCallbacks(watchdog);
         handler.postDelayed(watchdog, 15_000);
         TdApi.InputMessageDocument doc = new TdApi.InputMessageDocument(
@@ -239,6 +374,143 @@ public final class Uploader {
                     finishCurrent(false, false);
                 }
             }
+        });
+    }
+
+    // ---- Connection recovery ladder (v1.0.12) ----
+    // Attempt 1: soft — tell TDLib the current network and probe with
+    // a real request. Attempts 2-3: proper close-then-open restart,
+    // verified by probe before uploads resume. After that: honest
+    // pause, files stay queued, periodic retry. Never an infinite
+    // "reconnecting…" again.
+    private void beginRecovery() {
+        if (recovering || cancelled || !running) return;
+        if (queueEmpty() && current == null) return;
+        if (wifiBlocks()) {
+            pausedWifi = true;
+            safeProgress(Meta.WIFI_PAUSED_TEXT, 0, ok + failed, total);
+            handler.postDelayed(() -> { if (running && !cancelled) next(); },
+                    15_000);
+            return;
+        }
+        recoveryAttempt++;
+        int action = Meta.recoveryAction(recoveryAttempt);
+        if (action == Meta.RECOVERY_PAUSE) { pauseConnection(); return; }
+        recovering = true;
+        if (stallSinceAt == 0) stallSinceAt = System.currentTimeMillis();
+        if (td != null) td.setNetworkType(AutoBackup.networkKind(ctx));
+        if (action == Meta.RECOVERY_SOFT) {
+            recoveryPhase = "checking connection";
+            recoveryStatus();
+            if (td == null) { recovering = false; beginRecovery(); return; }
+            td.probe(Meta.PROBE_TIMEOUT_MS,
+                    () -> { if (recovering) recoveryVerified(); },
+                    () -> { if (recovering) { recovering = false; beginRecovery(); } });
+        } else {
+            recoveryPhase = "restarting connection";
+            recoveryStatus();
+            if (td == null) { recovering = false; beginRecovery(); return; }
+            td.reconnect(() -> {
+                if (!recovering) return;
+                recoveryPhase = "waiting for Telegram";
+                recoveryStatus();
+                waitReadyThenProbe();
+            });
+        }
+        handler.postDelayed(() -> { if (running && !cancelled) next(); }, 5_000);
+    }
+
+    private void waitReadyThenProbe() {
+        final boolean[] done = {false};
+        Runnable[] poll = new Runnable[1];
+        poll[0] = () -> {
+            if (done[0] || !recovering || cancelled || !running) return;
+            if (td != null && td.ready && td.chatId != 0) {
+                done[0] = true;
+                recoveryPhase = "checking connection";
+                recoveryStatus();
+                td.probe(Meta.PROBE_TIMEOUT_MS,
+                        () -> { if (recovering) recoveryVerified(); },
+                        () -> { if (recovering) { recovering = false; beginRecovery(); } });
+                return;
+            }
+            recoveryStatus();
+            handler.postDelayed(poll[0], 2_000);
+        };
+        handler.postDelayed(poll[0], 2_000);
+        handler.postDelayed(() -> {
+            if (done[0] || !recovering) return;
+            done[0] = true;
+            recovering = false;
+            beginRecovery();
+        }, Meta.RESTART_READY_TIMEOUT_MS);
+    }
+
+    private void recoveryVerified() {
+        recovering = false;
+        recoveryAttempt = 0;
+        consecutiveStalls = 0;
+        stallSinceAt = 0;
+        waitingSinceAt = 0;
+        safeProgress("Connection restored — resuming uploads.",
+                0, ok + failed, total);
+        handler.postDelayed(() -> { if (running && !cancelled) next(); }, 1_000);
+    }
+
+    private void pauseConnection() {
+        recovering = false;
+        pausedConnection = true;
+        safeProgress(Meta.CONNECTION_PAUSED_TEXT, 0, ok + failed, total);
+        UploadService.stop(ctx); // nothing uploading; save battery
+        handler.postDelayed(() -> {
+            if (running && !cancelled && pausedConnection) {
+                pausedConnection = false;
+                recoveryAttempt = 0;
+                UploadService.start(ctx, Meta.CONNECTION_PAUSED_TEXT);
+                beginRecovery();
+            }
+        }, Meta.RECOVERY_PAUSE_RETRY_MS);
+    }
+
+    /** Before resending a stalled file, check its old pending
+     *  message: if it actually sent during the outage, settle the
+     *  job as success without resending; otherwise delete the
+     *  pending copy first. Bounded by timeouts so a dead connection
+     *  cannot wedge the queue here either. */
+    private void reconcilePending(Job job) {
+        final long mid = pendingCleanupMessageId;
+        final long cid = pendingCleanupChatId != 0
+                ? pendingCleanupChatId : td.chatId;
+        final boolean[] done = {false};
+        Runnable proceed = () -> {
+            if (done[0]) return;
+            done[0] = true;
+            pendingCleanupMessageId = 0;
+            pendingCleanupChatId = 0;
+            pendingCleanupJob = null;
+            if (running && !cancelled && current == job) sendJob(job);
+        };
+        handler.postDelayed(proceed, 15_000);
+        td.send(new TdApi.GetMessage(cid, mid), r -> {
+            if (done[0]) return;
+            if (r instanceof TdApi.Message
+                    && ((TdApi.Message) r).sendingState == null) {
+                // It really sent: count it, never resend a duplicate.
+                done[0] = true;
+                pendingCleanupMessageId = 0;
+                pendingCleanupChatId = 0;
+                pendingCleanupJob = null;
+                current = job;
+                currentMessageId = ((TdApi.Message) r).id;
+                Td.Item it = Td.parseMessage((TdApi.Message) r);
+                if (it != null) currentFileId = it.fileId;
+                finishCurrent(true, false);
+                return;
+            }
+            // Pending/failed/not found: remove it, then resend fresh.
+            td.send(new TdApi.DeleteMessages(cid, new long[]{mid}, true),
+                    r2 -> proceed.run());
+            handler.postDelayed(proceed, 5_000);
         });
     }
 
@@ -295,6 +567,10 @@ public final class Uploader {
      *  without progress, bounded retry/skip after 180s. */
     private void checkStall() {
         if (!running || current == null || cancelled) return;
+        // Network switched to mobile data mid-upload with Wi-Fi-only
+        // on: pause this file honestly instead of spending mobile
+        // data or stalling silently (v1.0.12).
+        if (wifiBlocks()) { pauseForWifi(); return; }
         // Actively poll TDLib for progress: if UpdateFile events were
         // missed or matched to another id, this still moves the %.
         if (currentFileId != 0) {
@@ -333,48 +609,68 @@ public final class Uploader {
         handler.postDelayed(watchdog, 15_000);
     }
 
+    /** Remember a stalled attempt's pending message and try to
+     *  delete it now; if the delete cannot be confirmed (dead
+     *  connection), reconcilePending() settles it before resend. */
+    private void recordPendingCleanup() {
+        if (currentMessageId == 0) return;
+        final long mid = currentMessageId;
+        pendingCleanupMessageId = mid;
+        pendingCleanupChatId = td.chatId;
+        pendingCleanupJob = current;
+        td.send(new TdApi.DeleteMessages(td.chatId,
+                new long[]{mid}, true), r -> {
+            if (r instanceof TdApi.Ok && pendingCleanupMessageId == mid) {
+                pendingCleanupMessageId = 0;
+                pendingCleanupChatId = 0;
+                pendingCleanupJob = null;
+            }
+        });
+    }
+
+    /** Wi-Fi dropped to mobile data mid-upload, Wi-Fi-only on: put
+     *  the file back at the front and pause honestly until Wi-Fi
+     *  returns. The pending message is reconciled before resend. */
+    private void pauseForWifi() {
+        Job job = current;
+        if (job == null) return;
+        generation++;
+        handler.removeCallbacks(watchdog);
+        recordPendingCleanup();
+        current = null;
+        currentMessageId = 0; currentFileId = 0;
+        synchronized (queueLock) { queue.addFirst(job); }
+        pausedWifi = true;
+        safeProgress(Meta.WIFI_PAUSED_TEXT, 0, ok + failed, total);
+        handler.postDelayed(() -> { if (running && !cancelled) next(); },
+                15_000);
+    }
+
     private void stallRetry() {
         Job job = current;
         if (job == null) return;
         generation++; // late callbacks for this attempt are now stale
         handler.removeCallbacks(watchdog);
-        if (currentMessageId != 0) {
-            // Remove the stuck pending message so a retry cannot duplicate it.
-            td.send(new TdApi.DeleteMessages(td.chatId,
-                    new long[]{currentMessageId}, true), r -> {});
-        }
+        recordPendingCleanup();
         current = null;
         currentMessageId = 0; currentFileId = 0;
         // Connection watchdog: several files in a row with zero
         // progress means the connection is dead, not the files.
-        // Restart it and put this file back at the front without
-        // counting the stall against it (v1.0.11).
+        // Enter the bounded recovery ladder and put this file back
+        // at the front without counting the stall against it.
         consecutiveStalls++;
         if (stallSinceAt == 0) stallSinceAt = lastProgressAt;
-        long now = System.currentTimeMillis();
-        if (Meta.shouldReconnect(consecutiveStalls, lastReconnectAt, now)) {
-            lastReconnectAt = now;
+        if (consecutiveStalls >= Meta.CONNECTION_DEAD_STALLS) {
             consecutiveStalls = 0;
             synchronized (queueLock) { queue.addFirst(job); }
-            safeProgress("Connection lost — reconnecting… (no progress for "
-                    + Meta.stallElapsedText(now - stallSinceAt) + ")",
-                    0, ok + failed, total);
-            boolean restarted = false;
-            try { restarted = td != null && td.reconnect(); }
-            catch (Throwable ignored) {}
-            if (!restarted) {
-                safeProgress("Connection lost — reconnecting… "
-                        + "Telegram could not restart yet, will keep trying.",
-                        0, ok + failed, total);
-            }
-            if (!cancelled) handler.postDelayed(this::next, 5_000);
+            beginRecovery();
             return;
         }
         job.stallRetries++;
         if (Meta.stallAction(job.stallRetries - 1) == 2) {
             failed++;
             safeProgress("Skipped " + Meta.shortName(job.name, 42)
-                    + " — no upload progress after retries. "
+                    + " \u2014 no upload progress after retries. "
                     + "It will be tried again on the next backup.",
                     0, ok + failed, total);
             store.recordFailed(job.name, job.folder,
@@ -387,7 +683,7 @@ public final class Uploader {
         } else {
             synchronized (queueLock) { queue.add(job); } // retry after the rest
             safeProgress("No progress on " + Meta.shortName(job.name, 42)
-                    + " — moving to the next file, will retry this one after.",
+                    + " \u2014 moving to the next file, will retry this one after.",
                     0, ok + failed, total);
         }
         if (!cancelled) handler.postDelayed(this::next, 1500);
@@ -396,12 +692,9 @@ public final class Uploader {
     private void pauseForFlood(int waitSeconds) {
         generation++;
         handler.removeCallbacks(watchdog);
-        if (currentMessageId != 0) {
-            // Delete the failed/pending message so the retry cannot
-            // duplicate it in the channel.
-            td.send(new TdApi.DeleteMessages(td.chatId,
-                    new long[]{currentMessageId}, true), r -> {});
-        }
+        // Delete the failed/pending message so the retry cannot
+        // duplicate it in the channel (reconciled before resend).
+        recordPendingCleanup();
         Job retry = current;
         current = null;
         currentMessageId = 0; currentFileId = 0;
@@ -482,6 +775,10 @@ public final class Uploader {
     private void finish() {
         if (!running) return;
         running = false;
+        recovering = false;
+        pausedConnection = false;
+        pausedWifi = false;
+        unregisterNetworkCallback();
         if (activeUploader == this) activeUploader = null;
         handler.removeCallbacks(watchdog);
         current = null;

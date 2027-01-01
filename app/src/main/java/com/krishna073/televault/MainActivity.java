@@ -95,7 +95,7 @@ public final class MainActivity extends Activity {
             String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (v != null && !v.isEmpty()) return v;
         } catch (Exception ignored) {}
-        return "1.0.11";
+        return "1.0.12";
     }
     long appVersionCode() {
         try {
@@ -451,7 +451,19 @@ public final class MainActivity extends Activity {
                     passwordHint = ((TdApi.AuthorizationStateWaitPassword) st).passwordHint;
                     screen = "password"; render();
                 } else if (st instanceof TdApi.AuthorizationStateReady) {
-                    screen = "connecting"; statusMsg = "Finding your TELEVAULT channel…"; render();
+                    // A reconnect mid-session must not yank Krishna
+                    // off Home/Gallery into a connecting screen.
+                    if (!"home".equals(screen) && !"gallery".equals(screen)
+                            && !"folders".equals(screen)
+                            && !"foldergrid".equals(screen)
+                            && !"settings".equals(screen)
+                            && !"preview".equals(screen)
+                            && !"fullscreen".equals(screen)
+                            && !"needsattention".equals(screen)) {
+                        screen = "connecting";
+                        statusMsg = "Finding your TELEVAULT channel…";
+                        render();
+                    }
                 } else if (st instanceof TdApi.AuthorizationStateWaitEmailAddress
                         || st instanceof TdApi.AuthorizationStateWaitEmailCode
                         || st instanceof TdApi.AuthorizationStateWaitRegistration
@@ -467,7 +479,16 @@ public final class MainActivity extends Activity {
                 safeMode = false;
                 try { store.setStartupIncomplete(false); } catch (Throwable ignored) {}
                 try { loadLocalIndexItems(); } catch (Throwable ignored) {}
-                screen = "home";
+                if (td != null) td.setNetworkType(
+                        AutoBackup.networkKind(MainActivity.this));
+                // Reconnects fire onReady again: only leave setup/
+                // connecting screens, never interrupt browsing.
+                if ("connecting".equals(screen) || "setup".equals(screen)
+                        || "phone".equals(screen) || "code".equals(screen)
+                        || "password".equals(screen)
+                        || "problem".equals(screen)) {
+                    screen = "home";
+                }
                 render();
                 refreshItems(false); // background, throttled; counts update live
                 BackupJob.schedule(MainActivity.this, store);

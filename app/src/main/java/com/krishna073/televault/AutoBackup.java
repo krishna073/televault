@@ -47,6 +47,22 @@ public final class AutoBackup {
         } catch (Exception e) { return false; }
     }
 
+    /** Current network kind for TDLib's SetNetworkType (Meta.NET_*).
+     *  TDLib must be told when Wi-Fi drops to mobile data or it keeps
+     *  using dead sockets and uploads stall silently (v1.0.12). */
+    public static int networkKind(Context c) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) c.getSystemService(Context.CONNECTIVITY_SERVICE);
+            Network n = cm.getActiveNetwork();
+            if (n == null) return Meta.NET_NONE;
+            NetworkCapabilities cap = cm.getNetworkCapabilities(n);
+            if (cap == null) return Meta.NET_OTHER;
+            return Meta.networkKind(true,
+                    cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                    cap.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR));
+        } catch (Exception e) { return Meta.NET_OTHER; }
+    }
+
     public static boolean hasNetwork(Context c) {
         try {
             ConnectivityManager cm = (ConnectivityManager) c.getSystemService(Context.CONNECTIVITY_SERVICE);

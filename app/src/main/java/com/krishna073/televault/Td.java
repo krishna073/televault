@@ -32,13 +32,41 @@ public final class Td {
     public volatile boolean ready = false;
     public volatile long chatId = 0;
     public volatile long myUserId = 0;
-    private boolean paramsSent = false;
+    /** TDLib connection state (UpdateConnectionState): true only when
+     *  Telegram itself says the connection is ready. Auth can look
+     *  ready while the socket is dead — that is how uploads stalled
+     *  silently before v1.0.11, and how "reconnecting…" then ran
+     *  forever in v1.0.11. */
+    public volatile boolean connectionReady = false;
+    private volatile boolean connectionStateSeen = false;
+    private int lastNetworkKind = Meta.NET_OTHER;
     private boolean closed = false;
+    // Client generation identity (v1.0.12): every created client gets
+    // a new generation; only the current generation's updates and
+    // callbacks may touch app state. A closing client's late
+    // AuthorizationStateClosed / WaitTdlibParameters must never
+    // corrupt its replacement.
+    private int generation = 0;
+    private int closingGeneration = 0;
+    private int paramsSentGeneration = 0;
+    private Runnable afterCloseCallback;
     /** Live TDLib clients in this process. Two clients on one account
      *  database can lock each other and stall uploads, so the periodic
-     *  BackupJob skips while the app itself is connected. */
+     *  BackupJob skips while the app itself is connected. A client
+     *  counts as alive until its AuthorizationStateClosed arrives,
+     *  not merely until Close is sent. */
     private static int aliveClients = 0;
     public static boolean anyAlive() { return aliveClients > 0; }
+    /** Slots whose client is still closing. A new client for the same
+     *  slot (reconnect, account switch, BackupJob) must wait for the
+     *  old one to finish closing or the two fight over one database.
+     *  Pending starts run when the close completes (or after a
+     *  bounded timeout, so a hung close cannot wedge the app). */
+    private static final java.util.Map<Integer, Long> slotClosingSince =
+            new java.util.HashMap<>();
+    private static final java.util.Map<Integer, java.util.List<Runnable>>
+            slotPendingStarts = new java.util.HashMap<>();
+    private static final long CLOSE_WAIT_TIMEOUT_MS = 30_000L;
 
     public Td(Context ctx, Store store, int slot, Listener listener) {
         this.ctx = ctx.getApplicationContext();
@@ -49,17 +77,39 @@ public final class Td {
 
     /** Returns false instead of crashing when TDLib cannot start
      *  (native library failure, damaged database, …). Startup must
-     *  be fail-safe: Home opens even if Telegram cannot (v1.0.10). */
+     *  be fail-safe: Home opens even if Telegram cannot (v1.0.10).
+     *  If the previous client for this slot is still closing, the
+     *  start is deferred until the close completes (v1.0.12) and
+     *  true is returned — auth updates simply arrive a little later. */
     public boolean start() {
         if (client != null) return true;
+        closed = false;
+        synchronized (slotClosingSince) {
+            if (slotClosingSince.containsKey(slot)) {
+                slotPendingStarts
+                        .computeIfAbsent(slot, k -> new ArrayList<>())
+                        .add(() -> { if (!closed && client == null) createClient(); });
+                return true;
+            }
+        }
+        return createClient();
+    }
+
+    private boolean createClient() {
+        final int gen = ++generation;
+        ready = false;
+        chatId = 0;
+        connectionReady = false;
+        connectionStateSeen = false;
         try {
             client = Client.create(object -> {
                 if (object instanceof TdApi.Update) {
                     TdApi.Update u = (TdApi.Update) object;
-                    main.post(() -> handleUpdate(u));
+                    main.post(() -> handleUpdate(gen, u));
                 }
             }, null, null);
             aliveClients++;
+            applyNetworkType();
             return true;
         } catch (Throwable t) {
             client = null;
@@ -69,38 +119,158 @@ public final class Td {
 
     public void close() {
         closed = true;
-        if (client != null) {
-            try { client.send(new TdApi.Close(), r -> {}); } catch (Throwable ignored) {}
-            client = null;
-            if (aliveClients > 0) aliveClients--;
-        }
         ready = false;
+        closeCurrent(null);
     }
 
-    /** Restart the Telegram connection in place (v1.0.11): the
-     *  connection can die silently (network change, server drop)
-     *  while auth still looks ready, and uploads then stall forever
-     *  with no error. Closing and recreating the client on the same
-     *  database re-runs the auth flow; the known channel id is kept,
-     *  so onReady fires again once reconnected. Returns false if
-     *  TDLib could not start — the caller keeps the queue and the
-     *  watchdog will try again after the cooldown. */
-    public boolean reconnect() {
-        if (client != null) {
-            try { client.send(new TdApi.Close(), r -> {}); } catch (Throwable ignored) {}
-            client = null;
-            if (aliveClients > 0) aliveClients--;
+    /** Send Close and wait for AuthorizationStateClosed before
+     *  running afterClosed. TDLib releases the database only when
+     *  the close completes; opening the replacement earlier is what
+     *  wedged reconnect in v1.0.11. A bounded timeout guarantees
+     *  progress even if the Closed update never arrives — the
+     *  generation guard then keeps the old client's late updates
+     *  from touching the new client's state. */
+    private void closeCurrent(Runnable afterClosed) {
+        if (client == null) {
+            if (closingGeneration != 0) {
+                // A close is already in flight: chain onto it.
+                Runnable prev = afterCloseCallback;
+                afterCloseCallback = () -> {
+                    if (prev != null) prev.run();
+                    if (afterClosed != null) afterClosed.run();
+                };
+            } else if (afterClosed != null) {
+                afterClosed.run();
+            }
+            return;
         }
-        closed = false;
+        final int gen = generation;
+        closingGeneration = gen;
+        afterCloseCallback = afterClosed;
+        Client dying = client;
+        client = null;
         ready = false;
-        paramsSent = false;
-        return start();
+        connectionReady = false;
+        synchronized (slotClosingSince) {
+            slotClosingSince.put(slot, System.currentTimeMillis());
+        }
+        try { dying.send(new TdApi.Close(), r -> {}); }
+        catch (Throwable ignored) {}
+        main.postDelayed(() -> finishClose(gen), CLOSE_WAIT_TIMEOUT_MS);
+    }
+
+    /** The closing generation is fully closed (or timed out): it no
+     *  longer counts as alive, its slot may open a new client, and
+     *  deferred starts run. Late calls for the same generation are
+     *  harmless no-ops. */
+    private void finishClose(int gen) {
+        if (closingGeneration != gen) return;
+        closingGeneration = 0;
+        if (aliveClients > 0) aliveClients--;
+        java.util.List<Runnable> pending;
+        synchronized (slotClosingSince) {
+            slotClosingSince.remove(slot);
+            pending = slotPendingStarts.remove(slot);
+        }
+        Runnable after = afterCloseCallback;
+        afterCloseCallback = null;
+        if (after != null) {
+            try { after.run(); } catch (Throwable ignored) {}
+        }
+        if (pending != null) {
+            for (Runnable r : pending) {
+                try { r.run(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /** Restart the Telegram connection properly (v1.0.12): close the
+     *  old client fully, only then create the replacement on the
+     *  same database. done runs on the main thread once the new
+     *  client exists (auth/channel readiness still arrives via the
+     *  listener). The known channel id is rediscovered from the
+     *  store, so onReady fires again once reconnected. */
+    public void reconnect(Runnable done) {
+        closed = false;
+        closeCurrent(() -> {
+            boolean started = closed || client != null || start();
+            if (!started) {
+                try { listener.onError(
+                        "Telegram could not restart. Uploads stay queued."); }
+                catch (Throwable ignored) {}
+            }
+            if (done != null) done.run();
+        });
+    }
+
+    /** Tell TDLib what network the phone is on now (Meta.NET_*).
+     *  Called on network changes and when a client becomes ready;
+     *  without it TDLib keeps using sockets from the old network
+     *  after a Wi-Fi↔mobile switch and uploads stall silently. */
+    public void setNetworkType(int kind) {
+        lastNetworkKind = kind;
+        applyNetworkType();
+    }
+
+    private void applyNetworkType() {
+        if (client == null) return;
+        TdApi.NetworkType type;
+        switch (lastNetworkKind) {
+            case Meta.NET_WIFI: type = new TdApi.NetworkTypeWiFi(); break;
+            case Meta.NET_MOBILE: type = new TdApi.NetworkTypeMobile(); break;
+            case Meta.NET_NONE: type = new TdApi.NetworkTypeNone(); break;
+            default: type = new TdApi.NetworkTypeOther(); break;
+        }
+        try { client.send(new TdApi.SetNetworkType(type), r -> {}); }
+        catch (Throwable ignored) {}
+    }
+
+    /** Soft recovery probe: refresh the network type and make a real
+     *  request, requiring Telegram's own connection state to be
+     *  ready before declaring the connection healed. Exactly one of
+     *  ok/fail runs, on the main thread, within timeoutMs. */
+    public void probe(long timeoutMs, Runnable ok, Runnable fail) {
+        if (client == null || !ready) { fail.run(); return; }
+        final int gen = generation;
+        applyNetworkType();
+        final boolean[] answered = {false};
+        final boolean[] done = {false};
+        send(new TdApi.GetMe(), r -> {
+            if (r instanceof TdApi.User) answered[0] = true;
+        });
+        Runnable[] poll = new Runnable[1];
+        poll[0] = () -> {
+            if (done[0]) return;
+            boolean healed = answered[0]
+                    && (!connectionStateSeen || connectionReady)
+                    && Meta.acceptGeneration(gen, generation) && ready;
+            if (healed) { done[0] = true; ok.run(); return; }
+            if (!Meta.acceptGeneration(gen, generation)) {
+                done[0] = true; fail.run(); return;
+            }
+            main.postDelayed(poll[0], 1000);
+        };
+        main.postDelayed(poll[0], 1000);
+        main.postDelayed(() -> {
+            if (!done[0]) { done[0] = true; fail.run(); }
+        }, timeoutMs);
     }
 
     public void send(TdApi.Function<?> fn, Callback cb) {
-        if (client == null) { if (cb != null) main.post(() -> runCallback(cb, new TdApi.Error(0, "Not connected"))); return; }
+        Client c = client;
+        final int gen = generation;
+        if (c == null) { if (cb != null) main.post(() -> runCallback(cb, new TdApi.Error(0, "Not connected"))); return; }
         try {
-            client.send(fn, result -> { if (cb != null) main.post(() -> runCallback(cb, result)); });
+            c.send(fn, result -> {
+                if (cb == null) return;
+                // A replaced client's late result must not drive the
+                // new client's state; report it as a restart instead.
+                TdApi.Object out = Meta.acceptGeneration(gen, generation)
+                        || gen == closingGeneration
+                        ? result
+                        : new TdApi.Error(0, "Connection restarted");
+                main.post(() -> runCallback(cb, out));
+            });
         } catch (Throwable t) {
             if (cb != null) main.post(() -> runCallback(cb, new TdApi.Error(0, "Not connected")));
         }
@@ -114,32 +284,57 @@ public final class Td {
         }
     }
 
-    private void handleUpdate(TdApi.Update u) {
-        if (closed) return;
-        try { handleUpdateInner(u); }
+    private void handleUpdate(int gen, TdApi.Update u) {
+        // The closing generation has exactly one job left: report
+        // that it finished closing. Everything else it says is
+        // stale and must not touch the replacement's state.
+        if (gen == closingGeneration) {
+            if (u instanceof TdApi.UpdateAuthorizationState
+                    && ((TdApi.UpdateAuthorizationState) u).authorizationState
+                            instanceof TdApi.AuthorizationStateClosed) {
+                finishClose(gen);
+            }
+            return;
+        }
+        if (!Meta.acceptGeneration(gen, generation) || closed) return;
+        try { handleUpdateInner(gen, u); }
         catch (Throwable t) {
             try { listener.onError("Something went wrong talking to Telegram. Please try again."); }
             catch (Throwable ignored) {}
         }
     }
 
-    private void handleUpdateInner(TdApi.Update u) {
+    private void handleUpdateInner(int gen, TdApi.Update u) {
+        if (u instanceof TdApi.UpdateConnectionState) {
+            connectionStateSeen = true;
+            connectionReady = ((TdApi.UpdateConnectionState) u).state
+                    instanceof TdApi.ConnectionStateReady;
+        }
         listener.onUpdate(u);
         if (u instanceof TdApi.UpdateAuthorizationState) {
             TdApi.AuthorizationState st = ((TdApi.UpdateAuthorizationState) u).authorizationState;
             if (st instanceof TdApi.AuthorizationStateWaitTdlibParameters) {
-                if (!paramsSent) { paramsSent = true; sendParameters(); }
+                if (paramsSentGeneration != gen) {
+                    paramsSentGeneration = gen;
+                    sendParameters(gen);
+                }
             } else if (st instanceof TdApi.AuthorizationStateReady) {
                 ready = true;
-                onLoggedIn();
+                applyNetworkType();
+                onLoggedIn(gen);
             } else if (st instanceof TdApi.AuthorizationStateClosed) {
+                // Closed without us asking (server/log out): this
+                // generation is gone and no longer counts as alive.
                 ready = false;
+                connectionReady = false;
+                client = null;
+                if (aliveClients > 0) aliveClients--;
             }
             listener.onAuthState(st);
         }
     }
 
-    private void sendParameters() {
+    private void sendParameters(int gen) {
       try {
         File base = new File(ctx.getFilesDir(), "tdlib" + slot);
         File db = new File(base, "db"); File files = new File(base, "files");
@@ -162,7 +357,13 @@ public final class Td {
             p.applicationVersion = ctx.getPackageManager()
                     .getPackageInfo(ctx.getPackageName(), 0).versionName;
         } catch (Exception e) { p.applicationVersion = "1.0.2"; }
-        send(p, r -> { if (r instanceof TdApi.Error) listener.onError(errText((TdApi.Error) r)); });
+        send(p, r -> {
+            // A restart error belongs to the replaced client: never toast it.
+            if (r instanceof TdApi.Error
+                    && Meta.acceptGeneration(gen, generation)
+                    && !"Connection restarted".equals(((TdApi.Error) r).message))
+                listener.onError(errText((TdApi.Error) r));
+        });
       } catch (Throwable t) {
         listener.onChannelProblem("The saved Telegram connection on this phone is damaged, "
                 + "so the app could not open it. Your files are safe in the TELEVAULT channel. "
@@ -170,62 +371,66 @@ public final class Td {
       }
     }
 
-    private void onLoggedIn() {
+    private void onLoggedIn(int gen) {
         send(new TdApi.GetMe(), r -> {
+            if (!Meta.acceptGeneration(gen, generation)) return;
             if (r instanceof TdApi.User) {
                 TdApi.User me = (TdApi.User) r;
                 myUserId = me.id;
                 String name = (me.firstName + " " + (me.lastName == null ? "" : me.lastName)).trim();
                 store.saveIdentity(slot, me.id, name, me.phoneNumber == null ? "" : me.phoneNumber);
             }
-            ensureChannel();
+            ensureChannel(gen);
         });
     }
 
     /** Find the shared TELEVAULT channel; create it only if no account knows one yet.
      *  If the other account created it but this account is not a member yet, we must
      *  NOT create a duplicate — report the problem so Krishna adds this account. */
-    private void ensureChannel() {
+    private void ensureChannel(int gen) {
         long known = store.channelId();
         if (known != 0) {
             send(new TdApi.GetChat(known), r -> {
+                if (!Meta.acceptGeneration(gen, generation)) return;
                 if (r instanceof TdApi.Chat && isVaultChannel((TdApi.Chat) r)) {
                     chatId = known;
-                    afterChannel();
+                    afterChannel(gen);
                 } else {
-                    searchChannel(true);
+                    searchChannel(gen, true);
                 }
             });
         } else {
-            searchChannel(false);
+            searchChannel(gen, false);
         }
     }
 
-    private void searchChannel(boolean knownButUnreachable) {
+    private void searchChannel(int gen, boolean knownButUnreachable) {
         send(new TdApi.SearchChats("TELEVAULT", null, 20), r -> {
+            if (!Meta.acceptGeneration(gen, generation)) return;
             if (r instanceof TdApi.Chats) {
                 long[] ids = ((TdApi.Chats) r).chatIds;
-                checkChats(ids, 0, knownButUnreachable);
+                checkChats(gen, ids, 0, knownButUnreachable);
             } else if (knownButUnreachable) {
                 notMemberYet();
             } else {
-                createChannel();
+                createChannel(gen);
             }
         });
     }
 
-    private void checkChats(long[] ids, int i, boolean knownButUnreachable) {
+    private void checkChats(int gen, long[] ids, int i, boolean knownButUnreachable) {
         if (i >= ids.length) {
-            if (knownButUnreachable) notMemberYet(); else createChannel();
+            if (knownButUnreachable) notMemberYet(); else createChannel(gen);
             return;
         }
         send(new TdApi.GetChat(ids[i]), r -> {
+            if (!Meta.acceptGeneration(gen, generation)) return;
             if (r instanceof TdApi.Chat && isVaultChannel((TdApi.Chat) r)) {
                 chatId = ids[i];
                 store.setChannelId(chatId);
-                afterChannel();
+                afterChannel(gen);
             } else {
-                checkChats(ids, i + 1, knownButUnreachable);
+                checkChats(gen, ids, i + 1, knownButUnreachable);
             }
         });
     }
@@ -236,13 +441,14 @@ public final class Td {
                 && ((TdApi.ChatTypeSupergroup) c.type).isChannel;
     }
 
-    private void createChannel() {
+    private void createChannel(int gen) {
         send(new TdApi.CreateNewSupergroupChat("TELEVAULT", false, true,
                 "TeleVault private backup. Do not delete.", null, 0, false), r -> {
+            if (!Meta.acceptGeneration(gen, generation)) return;
             if (r instanceof TdApi.Chat) {
                 chatId = ((TdApi.Chat) r).id;
                 store.setChannelId(chatId);
-                afterChannel();
+                afterChannel(gen);
             } else if (r instanceof TdApi.Error) {
                 listener.onChannelProblem("Could not create the TELEVAULT channel: "
                         + Meta.friendlyError(((TdApi.Error) r).message));
@@ -258,7 +464,8 @@ public final class Td {
                 + "Then come back and switch to this account again.");
     }
 
-    private void afterChannel() {
+    private void afterChannel(int gen) {
+        if (!Meta.acceptGeneration(gen, generation)) return;
         listener.onReady(chatId);
         tryAddOtherAccount();
     }

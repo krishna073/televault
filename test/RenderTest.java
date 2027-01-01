@@ -27,7 +27,7 @@ import static org.junit.Assert.assertEquals;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, qualifiers = "w412dp-h915dp",
-        manifest = "/home/hatch/workspace/televault/.build/build12/AndroidManifest.xml",
+        manifest = "/home/hatch/workspace/televault/.build/build13/AndroidManifest.xml",
         resourceDir = "/home/hatch/workspace/televault/app/src/main/res")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class RenderTest {
@@ -692,6 +692,7 @@ public class RenderTest {
         a.getSharedPreferences("televault", android.content.Context.MODE_PRIVATE)
                 .edit().clear().commit();
         Store store = new Store(a);
+        store.setWifiOnly(false);
         final boolean[] finished = {false};
         Uploader up = new Uploader(a, null, store, new Uploader.Listener() {
             @Override public void onProgress(String t, int p, int d, int total) {
@@ -780,6 +781,58 @@ public class RenderTest {
                 (n.flags & Notification.FLAG_ONGOING_EVENT) != 0);
         svc.onDestroy();
         assertTrue(!UploadService.isRunning());
+    }
+
+    /** v1.0.12: with Telegram unreachable, recovery climbs the
+     *  bounded ladder (soft probe -> restarts) and then pauses
+     *  honestly with the file still queued — never the infinite
+     *  "reconnecting…" of v1.0.11, never Needs attention. */
+    @Test public void recoveryLadderPausesHonestly() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        a.getSharedPreferences("televault", android.content.Context.MODE_PRIVATE)
+                .edit().clear().commit();
+        Store store = new Store(a);
+        store.setWifiOnly(false);
+        Td td = new Td(a, store, 1, new Td.Listener() {
+            @Override public void onAuthState(org.drinkless.tdlib.TdApi.AuthorizationState s) {}
+            @Override public void onReady(long chatId) {}
+            @Override public void onChannelProblem(String m) {}
+            @Override public void onUpdate(org.drinkless.tdlib.TdApi.Update u) {}
+            @Override public void onError(String m) {}
+        });
+        final java.util.List<String> texts = new ArrayList<>();
+        Uploader up = new Uploader(a, td, store, new Uploader.Listener() {
+            @Override public void onProgress(String t, int p, int d, int total) {
+                texts.add(t);
+            }
+            @Override public void onFinished(int ok, int failed, boolean cancelled) {}
+        });
+        File real = new File(a.getCacheDir(), "waiting.jpg");
+        try (FileOutputStream fos = new FileOutputStream(real)) { fos.write(new byte[10]); }
+        up.add(new Uploader.Job(real, "waiting.jpg", "DCIM/Camera"));
+        up.start();
+        // Pretend Telegram has already been unreachable for a minute
+        // so the next waiting tick enters the recovery ladder.
+        java.lang.reflect.Field waitingF = Uploader.class
+                .getDeclaredField("waitingSinceAt");
+        waitingF.setAccessible(true);
+        waitingF.setLong(up, System.currentTimeMillis() - 61_000);
+        java.lang.reflect.Field stallF = Uploader.class
+                .getDeclaredField("stallSinceAt");
+        stallF.setAccessible(true);
+        stallF.setLong(up, System.currentTimeMillis() - 61_000);
+        // Waiting-for-Telegram minute, soft probe, two restart waits:
+        // simulated time runs the whole ladder.
+        ShadowLooper.idleMainLooper(5, java.util.concurrent.TimeUnit.MINUTES);
+        boolean sawAttempt = false;
+        for (String t : texts) if (t.contains("attempt 2")) sawAttempt = true;
+        assertTrue("status showed recovery attempt", sawAttempt);
+        assertEquals("final status is the honest pause",
+                Meta.CONNECTION_PAUSED_TEXT, texts.get(texts.size() - 1));
+        assertEquals("file stays queued, not lost", 1, up.pending());
+        assertEquals("file not dumped into needs attention",
+                0, store.failedCount());
+        up.cancel();
     }
 
     /** 80 waiting camera photos in a fake MediaStore (Robolectric's

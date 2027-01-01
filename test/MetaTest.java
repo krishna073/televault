@@ -512,6 +512,57 @@ public class MetaTest {
                 && raceMerged.get(1).folder.equals("Pictures/Screenshots"),
                 "snapshot merge keeps exact folders per file");
 
+        // v1.0.12 recovery ladder: soft probe, proper restarts, then
+        // an honest pause — never infinite "reconnecting…" (the
+        // v1.0.11 reconnect opened a new client before the old one
+        // closed and wedged for 7+ minutes on Krishna's phone).
+        check(Meta.recoveryAction(1) == Meta.RECOVERY_SOFT,
+                "recovery attempt 1 is soft probe");
+        check(Meta.recoveryAction(2) == Meta.RECOVERY_RESTART,
+                "recovery attempt 2 is full restart");
+        check(Meta.recoveryAction(3) == Meta.RECOVERY_RESTART,
+                "recovery attempt 3 is full restart again");
+        check(Meta.recoveryAction(4) == Meta.RECOVERY_PAUSE,
+                "recovery attempt 4 pauses honestly");
+        check(Meta.recoveryAction(99) == Meta.RECOVERY_PAUSE,
+                "recovery ladder is capped, never infinite");
+        check(Meta.CONNECTION_PAUSED_TEXT.contains("uploads paused")
+                && Meta.CONNECTION_PAUSED_TEXT.contains("retry automatically"),
+                "paused text is honest and promises retry");
+        check(Meta.reconnectStatusText(2, "waiting for Telegram", 80_000)
+                .equals("Reconnecting\u2026 attempt 2, waiting for Telegram (1m 20s)"),
+                "reconnect status shows attempt, phase, elapsed");
+        check(Meta.reconnectStatusText(1, "checking connection", 5_000)
+                .contains("attempt 1"),
+                "reconnect status attempt 1");
+        // Generation guard: a closing client's late updates (Closed /
+        // WaitTdlibParameters) must not touch the replacement.
+        check(Meta.acceptGeneration(3, 3), "current generation accepted");
+        check(!Meta.acceptGeneration(2, 3),
+                "old generation late update rejected");
+        check(!Meta.acceptGeneration(4, 3),
+                "future generation update rejected");
+        check(!Meta.acceptGeneration(0, 0),
+                "no client generation rejected");
+        // Network switch Wi-Fi -> LTE (seen 1 Jan 2027): kind mapping
+        // for SetNetworkType and honest Wi-Fi-only pause.
+        check(Meta.networkKind(false, false, false) == Meta.NET_NONE,
+                "no network kind");
+        check(Meta.networkKind(true, true, false) == Meta.NET_WIFI,
+                "wifi network kind");
+        check(Meta.networkKind(true, false, true) == Meta.NET_MOBILE,
+                "mobile network kind after wifi drop");
+        check(Meta.networkKind(true, false, false) == Meta.NET_OTHER,
+                "other network kind");
+        check(Meta.wifiOnlyBlocks(true, false),
+                "wifi-only blocks metered mobile data");
+        check(!Meta.wifiOnlyBlocks(true, true),
+                "wifi-only allows unmetered wifi");
+        check(!Meta.wifiOnlyBlocks(false, false),
+                "wifi-only off allows mobile data");
+        check(Meta.WIFI_PAUSED_TEXT.contains("Wi-Fi only"),
+                "wifi pause text names the reason");
+
         System.out.println("ALL " + passed + " TESTS PASSED");
     }
 }
