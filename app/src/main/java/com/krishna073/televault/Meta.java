@@ -183,10 +183,41 @@ public final class Meta {
     }
 
     /** Upload stall watchdog: warn after 60s without progress, move on
-     *  after 180s so one stuck file cannot block the queue forever. */
+     *  after the size-scaled bound so one stuck file cannot block the
+     *  queue forever. A file is skipped to Needs attention on its
+     *  second stall (v1.0.11): three stalls per file across a 49-file
+     *  queue meant a dead connection silently rotated for over an
+     *  hour with nothing succeeding, failing or being reported
+     *  (1 Jan 2027, 203 files / Today 38/100 for a full hour). */
     public static final long STALL_WARN_MS = 60_000L;
     public static final long STALL_RETRY_MS = 180_000L;
-    public static final int MAX_STALL_RETRIES = 2;
+    public static final int MAX_STALL_RETRIES = 1;
+
+    /** Consecutive no-progress stalls (different files, no progress or
+     *  success in between) that mean the Telegram connection itself is
+     *  dead, not the files: restart the connection instead of
+     *  rotating the queue silently (v1.0.11). */
+    public static final int CONNECTION_DEAD_STALLS = 3;
+    /** Minimum gap between connection restarts, so a still-dead
+     *  connection cannot loop restarts back to back. */
+    public static final long RECONNECT_COOLDOWN_MS = 120_000L;
+
+    public static boolean shouldReconnect(int consecutiveNoProgressStalls,
+                                          long lastReconnectAtMillis,
+                                          long nowMillis) {
+        if (consecutiveNoProgressStalls < CONNECTION_DEAD_STALLS) return false;
+        return lastReconnectAtMillis == 0
+                || nowMillis - lastReconnectAtMillis >= RECONNECT_COOLDOWN_MS;
+    }
+
+    /** Honest elapsed-stall text for Home: "45s", "3m 20s", "1h 5m". */
+    public static String stallElapsedText(long elapsedMs) {
+        long s = Math.max(0, elapsedMs / 1000);
+        if (s < 60) return s + "s";
+        long m = s / 60;
+        if (m < 60) return m + "m " + (s % 60) + "s";
+        return (m / 60) + "h " + (m % 60) + "m";
+    }
 
     /** 0 = progressing, 1 = waiting (show honest status), 2 = retry/skip. */
     public static int stallState(long lastProgressAtMillis, long nowMillis) {

@@ -31,7 +31,7 @@ Target: Pixel 8 (arm64-v8a only in the APK).
 
 ## Build
 
-`./build-manual.sh 1.0.10 11` — manual javac + d8 + aapt2 (no Gradle).
+`./build-manual.sh 1.0.11 12` — manual javac + d8 + aapt2 (no Gradle).
 Signing key: `signing/televault.keystore` + `signing/pass.txt` — private,
 never deliver, reuse for every update.
 
@@ -54,7 +54,7 @@ never deliver, reuse for every update.
 
 ## Tests
 
-- `test/MetaTest.java` — 199 JVM checks: clean + legacy caption parsing,
+- `test/MetaTest.java` — 209 JVM checks: clean + legacy caption parsing,
   hidden index JSON round-trip/merge/throttle, dedupe keys, 2 GB limit,
   human sizes,
   phone masking, friendly errors, daily-limit logic, Asia/Dhaka date
@@ -91,7 +91,7 @@ never deliver, reuse for every update.
 `io.github.tdlib-android:core:0.1.7` from Maven Central, verify its
 SHA-256 is `806f46c3bb0a5dbb38282fd72ec1f89c72566f4f3363be2c6190e8814acb2a6b`,
 place it at `libs/core-0.1.7.aar`, then run
-`./build-manual.sh 1.0.10 11`. Signing keystore is private and not in git;
+`./build-manual.sh 1.0.11 12`. Signing keystore is private and not in git;
 a fresh clone must generate its own key (updates then will not install
 over Krishna's builds).
 
@@ -276,3 +276,28 @@ over Krishna's builds).
   lines), incomplete-startup safe Home, and TDLib-init-failure landing
   on safe Home. Home (safe) / Settings renders inspected; Settings
   shows version 1.0.10.
+
+## v1.0.11 (1 Jan 2027, versionCode 12)
+
+- Upload stall fix: on Krishna's Pixel 8 uploads silently stopped for
+  a full hour (203 files, Today 38/100, 49 queued, nothing succeeding
+  or failing). Causes: a dead Telegram connection made the watchdog
+  rotate stalled files to the queue end (3 stalls to skip x 49 files
+  = 73-minute silent cycle, no reconnect ever attempted); no
+  foreground service/wake lock, so screen-off/background stopped
+  uploads; an exception while a job settled could leave running=true
+  with the queue dead. Now: connection-aware watchdog (3 consecutive
+  no-progress stalls restart the Telegram connection in place and
+  resume, Home shows "Connection lost — reconnecting…" + stall
+  elapsed, 2-minute restart cooldown, queue waits honestly for auth
+  instead of failing files); a file stalls twice -> Needs attention;
+  finishCurrent is finally-style and every listener callback is
+  exception-guarded so the next file always starts; UploadService
+  foreground service + wake lock + tap-to-open notification while
+  uploading (stops on finish/cancel/daily-limit pause), Wi-Fi-only
+  and daily limit still enforced. Safe-Home startup, 10-second
+  entry delay, design and English UI unchanged.
+- Tests: 209 JVM checks; 14 Robolectric tests including listener
+  exception not killing the queue, second stall skipping to Needs
+  attention, and foreground-service notification. Home/Settings
+  renders inspected; Settings shows version 1.0.11.

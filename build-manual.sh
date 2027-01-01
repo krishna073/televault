@@ -48,9 +48,10 @@ PASS=$(cat "$ROOT/signing/pass.txt")
   --v4-signing-enabled false --out "$OUT" "$BUILD/aligned.apk"
 
 echo "=== badging ==="
-"$BT/aapt2" dump badging "$OUT" | sed -n '1,8p'
-"$BT/aapt2" dump badging "$OUT" | grep -q "^sdkVersion:'24'" || { echo "FATAL sdkVersion"; exit 1; }
-"$BT/aapt2" dump badging "$OUT" | grep -q "^targetSdkVersion:'34'" || { echo "FATAL targetSdk"; exit 1; }
+BADGING=$("$BT/aapt2" dump badging "$OUT")
+echo "$BADGING" | sed -n '1,8p'
+echo "$BADGING" | grep -q "^sdkVersion:'24'" || { echo "FATAL sdkVersion"; exit 1; }
+echo "$BADGING" | grep -q "^targetSdkVersion:'34'" || { echo "FATAL targetSdk"; exit 1; }
 "$BT/apksigner" verify --verbose "$OUT" | grep -E 'Verifies|scheme'
 echo "=== apk contents ==="
 unzip -l "$OUT"

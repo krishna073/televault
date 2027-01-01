@@ -77,6 +77,26 @@ public final class Td {
         ready = false;
     }
 
+    /** Restart the Telegram connection in place (v1.0.11): the
+     *  connection can die silently (network change, server drop)
+     *  while auth still looks ready, and uploads then stall forever
+     *  with no error. Closing and recreating the client on the same
+     *  database re-runs the auth flow; the known channel id is kept,
+     *  so onReady fires again once reconnected. Returns false if
+     *  TDLib could not start — the caller keeps the queue and the
+     *  watchdog will try again after the cooldown. */
+    public boolean reconnect() {
+        if (client != null) {
+            try { client.send(new TdApi.Close(), r -> {}); } catch (Throwable ignored) {}
+            client = null;
+            if (aliveClients > 0) aliveClients--;
+        }
+        closed = false;
+        ready = false;
+        paramsSent = false;
+        return start();
+    }
+
     public void send(TdApi.Function<?> fn, Callback cb) {
         if (client == null) { if (cb != null) main.post(() -> runCallback(cb, new TdApi.Error(0, "Not connected"))); return; }
         try {

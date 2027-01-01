@@ -27,7 +27,7 @@ import static org.junit.Assert.assertEquals;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, qualifiers = "w412dp-h915dp",
-        manifest = "/home/hatch/workspace/televault/.build/build11/AndroidManifest.xml",
+        manifest = "/home/hatch/workspace/televault/.build/build12/AndroidManifest.xml",
         resourceDir = "/home/hatch/workspace/televault/app/src/main/res")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class RenderTest {
@@ -682,6 +682,104 @@ public class RenderTest {
         assertEquals("home", a.screen);
         assertTrue(a.safeMode);
         assertTrue(hasText(a.getWindow().getDecorView(), "Opened safely"));
+    }
+
+    /** v1.0.11: a listener exception while a job settles must not
+     *  kill the queue (running=true, nothing ever starting again was
+     *  one path to the hour-long silent stall, 1 Jan 2027). */
+    @Test public void listenerExceptionDoesNotKillQueue() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        a.getSharedPreferences("televault", android.content.Context.MODE_PRIVATE)
+                .edit().clear().commit();
+        Store store = new Store(a);
+        final boolean[] finished = {false};
+        Uploader up = new Uploader(a, null, store, new Uploader.Listener() {
+            @Override public void onProgress(String t, int p, int d, int total) {
+                throw new RuntimeException("ui boom");
+            }
+            @Override public void onJobSettled(boolean ok, Uploader.Job j, long size,
+                                               long mid, int fid) {
+                throw new RuntimeException("settled boom");
+            }
+            @Override public void onFinished(int ok, int failed, boolean cancelled) {
+                finished[0] = true;
+                throw new RuntimeException("finished boom");
+            }
+        });
+        File real = new File(a.getCacheDir(), "real.jpg");
+        try (FileOutputStream fos = new FileOutputStream(real)) { fos.write(new byte[10]); }
+        Uploader.Job current = new Uploader.Job(real, "real.jpg", "DCIM/Camera");
+        Uploader.Job missing = new Uploader.Job(
+                new File(a.getCacheDir(), "gone.jpg"), "gone.jpg", "DCIM/Camera");
+        up.add(missing);
+        java.lang.reflect.Field runningF = Uploader.class.getField("running");
+        runningF.setBoolean(up, true);
+        java.lang.reflect.Field currentF = Uploader.class.getDeclaredField("current");
+        currentF.setAccessible(true);
+        currentF.set(up, current);
+        java.lang.reflect.Method finishCurrent = Uploader.class
+                .getDeclaredMethod("finishCurrent", boolean.class, boolean.class);
+        finishCurrent.setAccessible(true);
+        finishCurrent.invoke(up, true, false); // must not throw
+        ShadowLooper.idleMainLooper(3, java.util.concurrent.TimeUnit.SECONDS);
+        assertTrue("queue reached finish despite listener exceptions", finished[0]);
+        assertEquals(0, up.pending());
+        assertTrue("uploader no longer running", !up.running);
+        assertEquals("missing file recorded for needs attention",
+                1, store.failedCount());
+    }
+
+    /** v1.0.11: a file stalling a second time goes to Needs
+     *  attention and the queue moves on, instead of rotating. */
+    @Test public void secondStallSkipsToNeedsAttention() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        a.getSharedPreferences("televault", android.content.Context.MODE_PRIVATE)
+                .edit().clear().commit();
+        Store store = new Store(a);
+        Uploader up = new Uploader(a, null, store, new Uploader.Listener() {
+            @Override public void onProgress(String t, int p, int d, int total) {}
+            @Override public void onFinished(int ok, int failed, boolean cancelled) {}
+        });
+        File real = new File(a.getCacheDir(), "stuck.mp4");
+        try (FileOutputStream fos = new FileOutputStream(real)) { fos.write(new byte[10]); }
+        Uploader.Job job = new Uploader.Job(real, "stuck.mp4", "Download");
+        job.stallRetries = 1; // already stalled once
+        Uploader.class.getField("running").setBoolean(up, true);
+        java.lang.reflect.Field currentF = Uploader.class.getDeclaredField("current");
+        currentF.setAccessible(true);
+        currentF.set(up, job);
+        java.lang.reflect.Method stallRetry = Uploader.class
+                .getDeclaredMethod("stallRetry");
+        stallRetry.setAccessible(true);
+        stallRetry.invoke(up);
+        assertEquals("second stall recorded in needs attention",
+                1, store.failedCount());
+        assertEquals(0, up.pending());
+    }
+
+    /** v1.0.11: foreground upload service shows an ongoing
+     *  tap-to-open notification and stops cleanly. */
+    @Test public void uploadServiceForegroundNotification() {
+        android.content.Context app = org.robolectric.RuntimeEnvironment.getApplication();
+        UploadService svc = Robolectric.buildService(UploadService.class)
+                .create().get();
+        svc.onStartCommand(null, 0, 1);
+        assertTrue(UploadService.isRunning());
+        android.app.NotificationManager nm = (android.app.NotificationManager)
+                app.getSystemService(android.content.Context.NOTIFICATION_SERVICE);
+        org.robolectric.shadows.ShadowNotificationManager shadow =
+                org.robolectric.Shadows.shadowOf(nm);
+        Notification n = shadow.getNotification(UploadService.NOTIFICATION_ID);
+        assertNotNull("foreground notification posted", n);
+        assertNotNull("notification tap opens app", n.contentIntent);
+        Intent saved = org.robolectric.Shadows.shadowOf(n.contentIntent)
+                .getSavedIntent();
+        assertEquals(MainActivity.class.getName(),
+                saved.getComponent().getClassName());
+        assertTrue("notification ongoing",
+                (n.flags & Notification.FLAG_ONGOING_EVENT) != 0);
+        svc.onDestroy();
+        assertTrue(!UploadService.isRunning());
     }
 
     /** 80 waiting camera photos in a fake MediaStore (Robolectric's

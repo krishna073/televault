@@ -297,10 +297,30 @@ public class MetaTest {
                 "short name untouched when short");
         check(Meta.shortName(null, 42).equals(""), "short name null safe");
 
-        // stall retry/skip decision: bounded, then skip (not lost)
+        // stall retry/skip decision (v1.0.11): skip to Needs attention
+        // on the second stall, not the third — three stalls per file
+        // across 49 queued files silently rotated for over an hour
+        // on a dead connection (1 Jan 2027).
         check(Meta.stallAction(0) == 1, "stall first time retries");
-        check(Meta.stallAction(1) == 1, "stall second time retries");
-        check(Meta.stallAction(2) == 2, "stall third time skips for next scan");
+        check(Meta.stallAction(1) == 2, "stall second time skips to needs attention");
+        check(Meta.stallAction(2) == 2, "stall later times still skip");
+
+        // connection watchdog (v1.0.11): 3 consecutive no-progress
+        // stalls = dead connection, restart it (with cooldown).
+        check(!Meta.shouldReconnect(0, 0, 1_000_000), "no reconnect when progressing");
+        check(!Meta.shouldReconnect(2, 0, 1_000_000), "no reconnect at 2 stalls");
+        check(Meta.shouldReconnect(3, 0, 1_000_000), "reconnect at 3 dead stalls");
+        check(Meta.shouldReconnect(5, 0, 1_000_000), "reconnect beyond 3 stalls");
+        check(!Meta.shouldReconnect(3, 1_000_000, 1_060_000),
+                "reconnect cooldown blocks back-to-back restarts");
+        check(Meta.shouldReconnect(3, 1_000_000, 1_120_000),
+                "reconnect allowed after cooldown");
+
+        // honest stall elapsed text for Home
+        check(Meta.stallElapsedText(45_000).equals("45s"), "stall elapsed seconds");
+        check(Meta.stallElapsedText(200_000).equals("3m 20s"), "stall elapsed minutes");
+        check(Meta.stallElapsedText(3_900_000).equals("1h 5m"), "stall elapsed hours");
+        check(Meta.stallElapsedText(-5).equals("0s"), "stall elapsed negative safe");
 
         // copy-cache budget counts copies from earlier scans too
         long copyCap = 200L * 1024 * 1024;

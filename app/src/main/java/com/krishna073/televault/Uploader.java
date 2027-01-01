@@ -57,6 +57,37 @@ public final class Uploader {
     private long lastUploaded = 0;
     private int generation = 0; // invalidates late callbacks after a stall retry
     private final Runnable watchdog = this::checkStall;
+    // Connection watchdog (v1.0.11): consecutive stalls with no
+    // progress/success between them mean the connection is dead.
+    private int consecutiveStalls = 0;
+    private long stallSinceAt = 0;      // first no-progress moment
+    private long lastReconnectAt = 0;
+    private long waitingSinceAt = 0;    // waiting for reconnect auth
+
+    // Listener callbacks must never kill the queue: an exception in
+    // UI/notification code once left running=true with nothing ever
+    // starting again (v1.0.11). Every callback goes through these.
+    private void safeProgress(String text, int pct, int done, int totalCount) {
+        UploadService.update(ctx, text);
+        try { listener.onProgress(text, pct, done, totalCount); }
+        catch (Throwable ignored) {}
+    }
+    private void safeSettled(boolean success, Job job, long size,
+                             long messageId, int fileId) {
+        try { listener.onJobSettled(success, job, size, messageId, fileId); }
+        catch (Throwable ignored) {}
+    }
+    private void safeFinished(int okCount, int failedCount, boolean wasCancelled) {
+        try { listener.onFinished(okCount, failedCount, wasCancelled); }
+        catch (Throwable ignored) {}
+    }
+    private void safePaused() {
+        try { listener.onPausedDailyLimit(); } catch (Throwable ignored) {}
+    }
+    private void noteProgressMade() {
+        consecutiveStalls = 0;
+        stallSinceAt = 0;
+    }
 
     // One upload queue at a time in this process: the periodic BackupJob
     // and the in-app uploader must never run side by side (two TDLib
@@ -106,6 +137,9 @@ public final class Uploader {
         running = true;
         cancelled = false;
         pausedDailyLimit = false;
+        // Keep the process alive with the screen off / app in
+        // background while the queue runs (v1.0.11).
+        UploadService.start(ctx, "Backing up…");
         next();
     }
 
@@ -123,12 +157,34 @@ public final class Uploader {
 
     private void next() {
         if (cancelled) { finish(); return; }
+        // After a connection restart, auth/channel take a few seconds:
+        // wait honestly instead of failing files into Needs attention.
+        if (td != null && !queueEmpty() && (!td.ready || td.chatId == 0)) {
+            long now = System.currentTimeMillis();
+            if (waitingSinceAt == 0) waitingSinceAt = now;
+            long waited = now - waitingSinceAt;
+            safeProgress("Connection lost — reconnecting… (no progress for "
+                    + Meta.stallElapsedText(
+                            stallSinceAt > 0 ? now - stallSinceAt : waited)
+                    + ")", 0, ok + failed, total);
+            if (waited > 180_000
+                    && Meta.shouldReconnect(Meta.CONNECTION_DEAD_STALLS,
+                            lastReconnectAt, now)) {
+                lastReconnectAt = now;
+                try { td.reconnect(); } catch (Throwable ignored) {}
+            }
+            handler.postDelayed(() -> { if (running && !cancelled) next(); },
+                    5_000);
+            return;
+        }
+        waitingSinceAt = 0;
         if (!queueEmpty() && store.dailyLimitReached()) {
             pausedDailyLimit = true;
-            listener.onProgress("Daily limit reached — resumes tomorrow. Today: "
+            UploadService.stop(ctx); // resumes tomorrow / next job run
+            safeProgress("Daily limit reached — resumes tomorrow. Today: "
                     + store.todayCount() + " / " + store.dailyLimit(),
                     100, ok + failed, total);
-            listener.onPausedDailyLimit();
+            safePaused();
             long delay = Meta.millisUntilTomorrow(System.currentTimeMillis());
             handler.postDelayed(() -> { if (running && pausedDailyLimit) start(); }, delay);
             return;
@@ -141,19 +197,19 @@ public final class Uploader {
             store.recordFailed(current.name, current.folder, 0,
                     "File could not be read", current.mediaKey, current.sourcePath);
             Job bad = current; current = null;
-            listener.onJobSettled(false, bad, 0, 0, 0);
+            safeSettled(false, bad, 0, 0, 0);
             cleanup(bad); next(); return;
         }
         if (Meta.tooBig(current.file.length())) {
             failed++;
             store.recordFailed(current.name, current.folder, current.file.length(),
                     "Over the 2 GB limit", current.mediaKey, current.sourcePath);
-            listener.onProgress(Meta.shortName(current.name, 42) + " is over the 2 GB limit and was skipped.", 0, ok + failed, total);
+            safeProgress(Meta.shortName(current.name, 42) + " is over the 2 GB limit and was skipped.", 0, ok + failed, total);
             Job big = current; long bigSize = big.file.length(); current = null;
-            listener.onJobSettled(false, big, bigSize, 0, 0);
+            safeSettled(false, big, bigSize, 0, 0);
             cleanup(big); next(); return;
         }
-        listener.onProgress("Uploading " + Meta.shortName(current.name, 42)
+        safeProgress("Uploading " + Meta.shortName(current.name, 42)
                 + " (" + Meta.humanSize(current.file.length()) + ") …",
                 0, ok + failed, total);
         lastProgressAt = System.currentTimeMillis();
@@ -178,7 +234,7 @@ public final class Uploader {
                 if (wait > 0) pauseForFlood(wait);
                 else {
                     currentFailReason = Meta.friendlyError(((TdApi.Error) r).message);
-                    listener.onProgress("Could not upload " + Meta.shortName(current.name, 42) + ": "
+                    safeProgress("Could not upload " + Meta.shortName(current.name, 42) + ": "
                             + currentFailReason, 0, ok + failed, total);
                     finishCurrent(false, false);
                 }
@@ -204,7 +260,7 @@ public final class Uploader {
                 else {
                     currentFailReason = Meta.friendlyError(
                             s.error == null ? "" : s.error.message);
-                    listener.onProgress("Upload failed for " + Meta.shortName(current.name, 42) + ": "
+                    safeProgress("Upload failed for " + Meta.shortName(current.name, 42) + ": "
                             + currentFailReason, 0, ok + failed, total);
                     finishCurrent(false, false);
                 }
@@ -225,9 +281,10 @@ public final class Uploader {
                 if (f.remote.uploadedSize > lastUploaded) {
                     lastUploaded = f.remote.uploadedSize;
                     lastProgressAt = System.currentTimeMillis();
+                    noteProgressMade();
                 }
                 int pct = size > 0 ? (int) Math.min(99, f.remote.uploadedSize * 100 / size) : 0;
-                listener.onProgress("Uploading " + Meta.shortName(current.name, 42) + " — " + pct + "% ("
+                safeProgress("Uploading " + Meta.shortName(current.name, 42) + " — " + pct + "% ("
                         + Meta.humanSize(f.remote.uploadedSize) + " of " + Meta.humanSize(size) + ")",
                         pct, ok + failed, total);
             }
@@ -248,10 +305,11 @@ public final class Uploader {
                 if (f.remote != null && f.remote.uploadedSize > lastUploaded) {
                     lastUploaded = f.remote.uploadedSize;
                     lastProgressAt = System.currentTimeMillis();
+                    noteProgressMade();
                     long size = job.file == null ? 0 : job.file.length();
                     int pct = size > 0
                             ? (int) Math.min(99, lastUploaded * 100 / size) : 0;
-                    listener.onProgress("Uploading " + Meta.shortName(job.name, 42)
+                    safeProgress("Uploading " + Meta.shortName(job.name, 42)
                             + " — " + pct + "% (" + Meta.humanSize(lastUploaded)
                             + " of " + Meta.humanSize(size) + ")",
                             pct, ok + failed, total);
@@ -265,7 +323,7 @@ public final class Uploader {
         if (state == 1) {
             long size = current.file == null ? 0 : current.file.length();
             int pct = size > 0 ? (int) Math.min(99, lastUploaded * 100 / size) : 0;
-            listener.onProgress("Waiting for Telegram… "
+            safeProgress("Waiting for Telegram… "
                     + Meta.shortName(current.name, 42)
                     + " (" + Meta.humanSize(size) + ") — " + pct
                     + "%, no progress for " + ((now - lastProgressAt) / 1000)
@@ -287,10 +345,35 @@ public final class Uploader {
         }
         current = null;
         currentMessageId = 0; currentFileId = 0;
+        // Connection watchdog: several files in a row with zero
+        // progress means the connection is dead, not the files.
+        // Restart it and put this file back at the front without
+        // counting the stall against it (v1.0.11).
+        consecutiveStalls++;
+        if (stallSinceAt == 0) stallSinceAt = lastProgressAt;
+        long now = System.currentTimeMillis();
+        if (Meta.shouldReconnect(consecutiveStalls, lastReconnectAt, now)) {
+            lastReconnectAt = now;
+            consecutiveStalls = 0;
+            synchronized (queueLock) { queue.addFirst(job); }
+            safeProgress("Connection lost — reconnecting… (no progress for "
+                    + Meta.stallElapsedText(now - stallSinceAt) + ")",
+                    0, ok + failed, total);
+            boolean restarted = false;
+            try { restarted = td != null && td.reconnect(); }
+            catch (Throwable ignored) {}
+            if (!restarted) {
+                safeProgress("Connection lost — reconnecting… "
+                        + "Telegram could not restart yet, will keep trying.",
+                        0, ok + failed, total);
+            }
+            if (!cancelled) handler.postDelayed(this::next, 5_000);
+            return;
+        }
         job.stallRetries++;
         if (Meta.stallAction(job.stallRetries - 1) == 2) {
             failed++;
-            listener.onProgress("Skipped " + Meta.shortName(job.name, 42)
+            safeProgress("Skipped " + Meta.shortName(job.name, 42)
                     + " — no upload progress after retries. "
                     + "It will be tried again on the next backup.",
                     0, ok + failed, total);
@@ -298,12 +381,12 @@ public final class Uploader {
                     job.file == null ? 0 : job.file.length(),
                     "Upload stalled \u2014 skipped for now",
                     job.mediaKey, job.sourcePath);
-            listener.onJobSettled(false, job,
+            safeSettled(false, job,
                     job.file == null ? 0 : job.file.length(), 0, 0);
             cleanup(job); // copy deleted; not marked done, listed for retry
         } else {
             synchronized (queueLock) { queue.add(job); } // retry after the rest
-            listener.onProgress("No progress on " + Meta.shortName(job.name, 42)
+            safeProgress("No progress on " + Meta.shortName(job.name, 42)
                     + " — moving to the next file, will retry this one after.",
                     0, ok + failed, total);
         }
@@ -323,7 +406,7 @@ public final class Uploader {
         current = null;
         currentMessageId = 0; currentFileId = 0;
         if (retry != null) synchronized (queueLock) { queue.addFirst(retry); }
-        listener.onProgress("Telegram asked to slow down. Pausing " + waitSeconds
+        safeProgress("Telegram asked to slow down. Pausing " + waitSeconds
                 + " seconds, then resuming automatically.", 0, ok + failed, total);
         handler.postDelayed(() -> { if (running && !cancelled) next(); },
                 Math.max(1000L, waitSeconds * 1000L));
@@ -334,7 +417,12 @@ public final class Uploader {
         if (current == null) { if (wasCancel) finish(); return; }
         Job done = current;
         current = null;
+        // Whatever bookkeeping/listener code does, the next file must
+        // start (or the queue must finish): an exception here once
+        // left running=true with the queue dead forever (v1.0.11).
+        try {
         if (success) {
+            noteProgressMade();
             ok++;
             store.removeFailed(done.mediaKey, done.name, done.folder);
             store.recordUpload();
@@ -367,13 +455,17 @@ public final class Uploader {
                     done.mediaKey, done.sourcePath);
         }
         currentFailReason = "";
-        if (!wasCancel) listener.onJobSettled(success, done,
+        if (!wasCancel) safeSettled(success, done,
                 done.file == null ? 0 : done.file.length(),
                 currentMessageId, currentFileId);
         cleanup(done);
-        if (wasCancel || cancelled) finish();
-        else if (queueEmpty()) next();
-        else handler.postDelayed(this::next, 1500); // gentle pacing between uploads
+        } catch (Throwable ignored) {
+            // Bookkeeping failure must not kill the queue.
+        } finally {
+            if (wasCancel || cancelled) finish();
+            else if (queueEmpty()) next();
+            else handler.postDelayed(this::next, 1500); // gentle pacing
+        }
     }
 
     private void cleanup(Job j) {
@@ -393,7 +485,8 @@ public final class Uploader {
         if (activeUploader == this) activeUploader = null;
         handler.removeCallbacks(watchdog);
         current = null;
-        listener.onFinished(ok, failed, cancelled);
+        UploadService.stop(ctx);
+        safeFinished(ok, failed, cancelled);
         total = 0; ok = 0; failed = 0;
     }
 }

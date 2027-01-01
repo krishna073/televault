@@ -69,6 +69,9 @@ public final class BackupJob extends JobService {
                 }
             }
             @Override public void onReady(long chatId) {
+                // Reconnect (v1.0.11) fires onReady again: the running
+                // uploader resumes itself, never create a second queue.
+                if (uploader != null && uploader.running) return;
                 uploader = new Uploader(BackupJob.this, td, store, new Uploader.Listener() {
                     @Override public void onProgress(String text, int pct, int d, int t) {
                         notifyUser(text, true);
