@@ -47,21 +47,30 @@ public final class Td {
         this.listener = listener;
     }
 
-    public void start() {
-        if (client != null) return;
-        aliveClients++;
-        client = Client.create(object -> {
-            if (object instanceof TdApi.Update) {
-                TdApi.Update u = (TdApi.Update) object;
-                main.post(() -> handleUpdate(u));
-            }
-        }, null, null);
+    /** Returns false instead of crashing when TDLib cannot start
+     *  (native library failure, damaged database, …). Startup must
+     *  be fail-safe: Home opens even if Telegram cannot (v1.0.10). */
+    public boolean start() {
+        if (client != null) return true;
+        try {
+            client = Client.create(object -> {
+                if (object instanceof TdApi.Update) {
+                    TdApi.Update u = (TdApi.Update) object;
+                    main.post(() -> handleUpdate(u));
+                }
+            }, null, null);
+            aliveClients++;
+            return true;
+        } catch (Throwable t) {
+            client = null;
+            return false;
+        }
     }
 
     public void close() {
         closed = true;
         if (client != null) {
-            try { client.send(new TdApi.Close(), r -> {}); } catch (Exception ignored) {}
+            try { client.send(new TdApi.Close(), r -> {}); } catch (Throwable ignored) {}
             client = null;
             if (aliveClients > 0) aliveClients--;
         }
@@ -69,12 +78,32 @@ public final class Td {
     }
 
     public void send(TdApi.Function<?> fn, Callback cb) {
-        if (client == null) { if (cb != null) main.post(() -> cb.run(new TdApi.Error(0, "Not connected"))); return; }
-        client.send(fn, result -> { if (cb != null) main.post(() -> cb.run(result)); });
+        if (client == null) { if (cb != null) main.post(() -> runCallback(cb, new TdApi.Error(0, "Not connected"))); return; }
+        try {
+            client.send(fn, result -> { if (cb != null) main.post(() -> runCallback(cb, result)); });
+        } catch (Throwable t) {
+            if (cb != null) main.post(() -> runCallback(cb, new TdApi.Error(0, "Not connected")));
+        }
+    }
+
+    private void runCallback(Callback cb, TdApi.Object result) {
+        try { cb.run(result); }
+        catch (Throwable t) {
+            try { listener.onError("Something went wrong talking to Telegram. Please try again."); }
+            catch (Throwable ignored) {}
+        }
     }
 
     private void handleUpdate(TdApi.Update u) {
         if (closed) return;
+        try { handleUpdateInner(u); }
+        catch (Throwable t) {
+            try { listener.onError("Something went wrong talking to Telegram. Please try again."); }
+            catch (Throwable ignored) {}
+        }
+    }
+
+    private void handleUpdateInner(TdApi.Update u) {
         listener.onUpdate(u);
         if (u instanceof TdApi.UpdateAuthorizationState) {
             TdApi.AuthorizationState st = ((TdApi.UpdateAuthorizationState) u).authorizationState;
@@ -91,6 +120,7 @@ public final class Td {
     }
 
     private void sendParameters() {
+      try {
         File base = new File(ctx.getFilesDir(), "tdlib" + slot);
         File db = new File(base, "db"); File files = new File(base, "files");
         db.mkdirs(); files.mkdirs();
@@ -113,6 +143,11 @@ public final class Td {
                     .getPackageInfo(ctx.getPackageName(), 0).versionName;
         } catch (Exception e) { p.applicationVersion = "1.0.2"; }
         send(p, r -> { if (r instanceof TdApi.Error) listener.onError(errText((TdApi.Error) r)); });
+      } catch (Throwable t) {
+        listener.onChannelProblem("The saved Telegram connection on this phone is damaged, "
+                + "so the app could not open it. Your files are safe in the TELEVAULT channel. "
+                + "Go back and use Reset connection, then log in again.");
+      }
     }
 
     private void onLoggedIn() {

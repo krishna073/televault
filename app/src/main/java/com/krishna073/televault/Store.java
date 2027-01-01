@@ -48,11 +48,44 @@ public final class Store {
     }
     public byte[] dbKey(int slot) {
         String v = getSecret("dbKey" + slot);
-        if (v != null) return Base64.decode(v, Base64.NO_WRAP);
+        if (v != null) {
+            try {
+                byte[] k = Base64.decode(v, Base64.NO_WRAP);
+                if (k.length >= 16) return k;
+            } catch (Exception ignored) {}
+            // A saved key that no longer decodes must not be silently
+            // replaced: the existing TDLib database is encrypted with
+            // the old key, and opening it with a fresh one can abort
+            // the process. Fail honestly; Reset connection clears it.
+            throw new IllegalStateException("saved connection key is damaged");
+        }
         byte[] k = new byte[32];
         new SecureRandom().nextBytes(k);
         putSecret("dbKey" + slot, Base64.encodeToString(k, Base64.NO_WRAP));
         return k;
+    }
+    public void clearDbKey(int slot) {
+        p.edit().remove("dbKey" + slot).commit();
+    }
+
+    // ---- fail-safe startup (v1.0.10) ----
+    /** True while a launch has not yet reached Home/ready. Written with
+     *  commit() so even a native crash cannot lose it: if the previous
+     *  launch died before Home, the next launch opens Home in safe
+     *  mode instead of crashing in a loop (1 Jan 2027). */
+    public boolean startupIncomplete() {
+        try { return p.getBoolean("startupIncomplete", false); }
+        catch (Exception e) { return false; }
+    }
+    public void setStartupIncomplete(boolean v) {
+        p.edit().putBoolean("startupIncomplete", v).commit();
+    }
+    public long lastSeenVersionCode() {
+        try { return p.getLong("lastSeenVersionCode", 0); }
+        catch (Exception e) { return 0; }
+    }
+    public void setLastSeenVersionCode(long v) {
+        p.edit().putLong("lastSeenVersionCode", v).apply();
     }
     public void saveIdentity(int slot, long userId, String name, String phone) {
         p.edit().putLong("userId" + slot, userId).putString("name" + slot, name)
@@ -293,9 +326,9 @@ public final class Store {
         } catch (Exception e) { /* never fall back to plaintext */ }
     }
     private String getSecret(String name) {
-        String stored = p.getString(name, null);
-        if (stored == null) return null;
         try {
+            String stored = p.getString(name, null);
+            if (stored == null) return null;
             String[] parts = stored.split(":");
             Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
             c.init(Cipher.DECRYPT_MODE, key(),

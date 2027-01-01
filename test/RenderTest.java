@@ -27,7 +27,7 @@ import static org.junit.Assert.assertEquals;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, qualifiers = "w412dp-h915dp",
-        manifest = "/home/hatch/workspace/televault/.build/build10/AndroidManifest.xml",
+        manifest = "/home/hatch/workspace/televault/.build/build11/AndroidManifest.xml",
         resourceDir = "/home/hatch/workspace/televault/app/src/main/res")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class RenderTest {
@@ -607,6 +607,81 @@ public class RenderTest {
         for (Thread t : threads) t.join();
         assertEquals(500, up.pending());
         assertEquals(500, up.pendingMediaKeys().size());
+    }
+
+    /** v1.0.10 fail-safe startup: upgrading with Krishna's real data
+     *  shape (161 files, 28 folders, Bengali names, logged in, daily
+     *  limit 100) must open Home in safe mode, never crash on launch
+     *  (1 Jan 2027: v1.0.9 splash-only crash loop). */
+    @Test public void upgradeSafeModeOpensHomeWith161() throws Exception {
+        android.content.Context app = org.robolectric.RuntimeEnvironment.getApplication();
+        // Persisted local index from the old version, incl. bad lines.
+        StringBuilder sb = new StringBuilder();
+        sb.append("garbage line\n\nshort\tline\n");
+        for (int i = 0; i < 161; i++) {
+            boolean video = i >= 140;
+            String name = i % 17 == 0 ? "ছবি-" + i + ".jpg"
+                    : (video ? "VID_" + i + ".mp4" : "IMG_" + i + ".jpg");
+            String folder = "Pictures/Folder" + (i % 28);
+            sb.append(Meta.enc(name)).append('\t').append(100000 + i).append('\t')
+                    .append(Meta.enc(folder)).append('\t').append(1767000000 + i).append('\t')
+                    .append(0).append('\t').append(Meta.enc("")).append('\t')
+                    .append(5000 + i).append('\t').append(6000 + i).append('\t')
+                    .append("").append('\t').append(video ? "video" : "photo").append('\t')
+                    .append(Meta.enc(video ? "video/mp4" : "image/jpeg")).append('\t')
+                    .append(Meta.enc("")).append('\n');
+        }
+        try (FileOutputStream fos = new FileOutputStream(
+                new File(app.getFilesDir(), "index.tsv"))) {
+            fos.write(sb.toString().getBytes("UTF-8"));
+        }
+        app.getSharedPreferences("televault", android.content.Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("loggedIn1", true)
+                .putString("name1", "পিঁপড়া বিদ্যা")
+                .putInt("cTotal", 161).putInt("cPhotos", 140).putInt("cVideos", 21)
+                .putLong("cWhen", System.currentTimeMillis())
+                .putBoolean("auto", true)
+                .putInt("dailyLimit", 100)
+                .putString("uploadDay", Meta.todayKey(System.currentTimeMillis()))
+                .putInt("uploadCount", 42)
+                .commit();
+
+        MainActivity a = Robolectric.buildActivity(MainActivity.class)
+                .create().start().resume().get();
+        assertEquals("home", a.screen);
+        assertTrue("safe mode on first upgraded launch", a.safeMode);
+        assertEquals(161, a.items.size());
+        assertEquals(161, a.currentCounts()[0]);
+        assertTrue(hasText(a.getWindow().getDecorView(), "Try connecting again"));
+        assertTrue(hasText(a.getWindow().getDecorView(), "Reset connection"));
+        shot(a, "test-render-home-safe.png");
+
+        // TDLib init failure (native lib cannot load here, standing in
+        // for any phone-side start failure) must land back on safe
+        // Home, not crash the launch.
+        a.startTd(1);
+        assertEquals("home", a.screen);
+        assertTrue(a.safeMode);
+        assertEquals(161, a.items.size());
+    }
+
+    /** v1.0.10: a previous launch that never reached Home (startup
+     *  marker still set) opens safe Home next time — no crash loop. */
+    @Test public void incompleteStartupOpensSafeHome() throws Exception {
+        android.content.Context app = org.robolectric.RuntimeEnvironment.getApplication();
+        app.getSharedPreferences("televault", android.content.Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("loggedIn1", true)
+                .putString("name1", "Krishna")
+                .putBoolean("startupIncomplete", true)
+                .putLong("lastSeenVersionCode", 11)
+                .commit();
+        MainActivity a = Robolectric.buildActivity(MainActivity.class)
+                .create().start().resume().get();
+        assertEquals("home", a.screen);
+        assertTrue(a.safeMode);
+        assertTrue(hasText(a.getWindow().getDecorView(), "Opened safely"));
     }
 
     /** 80 waiting camera photos in a fake MediaStore (Robolectric's

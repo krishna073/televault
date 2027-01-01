@@ -36,8 +36,20 @@ public final class BackupJob extends JobService {
     }
 
     @Override public boolean onStartJob(JobParameters params) {
+      try {
+        return onStartJobInner(params);
+      } catch (Throwable t) {
+        // Background work must never crash the process (v1.0.10).
+        return false;
+      }
+    }
+
+    private boolean onStartJobInner(JobParameters params) {
         stopped = false;
         Store store = new Store(this);
+        // Safe mode / a launch that never reached Home: do not start
+        // TDLib in the background either until Krishna reconnects.
+        if (store.startupIncomplete()) return false;
         if (!store.autoBackup()) return false;
         if (store.dailyLimitReached()) return false; // periodic job retries tomorrow
         if (store.wifiOnly() && !AutoBackup.isUnmetered(this)) return false;

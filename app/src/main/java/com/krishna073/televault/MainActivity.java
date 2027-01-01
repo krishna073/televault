@@ -95,7 +95,7 @@ public final class MainActivity extends Activity {
             String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (v != null && !v.isEmpty()) return v;
         } catch (Exception ignored) {}
-        return "1.0.9";
+        return "1.0.10";
     }
     long appVersionCode() {
         try {
@@ -118,6 +118,13 @@ public final class MainActivity extends Activity {
      *  leaving/re-entering or switching account replaces it, and any
      *  manual upload action cancels it (manual is always immediate). */
     Runnable pendingAutoRescan = null;
+    /** Fail-safe startup (v1.0.10): true when Home opened without
+     *  starting Telegram because the previous launch never reached
+     *  Home, this is the first launch after upgrading from a version
+     *  that could crash on launch, or TDLib failed to start. Home,
+     *  counts and the local index still work; connecting is one tap. */
+    boolean safeMode = false;
+    String safeModeMsg = "";
 
     void scheduleAutoRescanOnEntry() {
         cancelPendingAutoRescan();
@@ -139,22 +146,59 @@ public final class MainActivity extends Activity {
         super.onCreate(saved);
         store = new Store(this);
         // Preview cache hard cap (200 MB) also enforced on every app start.
-        new Thread(() -> PreviewCache.enforceCap(
-                PreviewCache.dir(this), PreviewCache.CAP_BYTES)).start();
+        new Thread(() -> {
+            try {
+                PreviewCache.enforceCap(PreviewCache.dir(this), PreviewCache.CAP_BYTES);
+            } catch (Throwable ignored) {}
+        }).start();
         buildShell();
         // Correct counts from the first frame: the persisted local index
         // is shown immediately, never a wrong "1 file" until Refresh.
-        loadLocalIndexItems();
-        int slot = store.activeSlot();
-        if (store.hasCreds(slot)) {
+        // A damaged index must never stop the app opening (v1.0.10).
+        try { loadLocalIndexItems(); } catch (Throwable ignored) {}
+        int slot = 1;
+        try { slot = store.activeSlot(); } catch (Throwable ignored) {}
+        if (slot != 1 && slot != 2) slot = 1;
+        boolean loggedIn = false, hasCreds = false;
+        try { loggedIn = store.loggedIn(slot); } catch (Throwable ignored) {}
+        try { hasCreds = store.hasCreds(slot); } catch (Throwable ignored) {}
+        // Fail-safe startup (v1.0.10): if the previous launch never
+        // reached Home, or this is the first launch after upgrading
+        // from a version without the startup marker (<=1.0.9 could
+        // crash on launch with existing data, 1 Jan 2027), open Home
+        // in safe mode first. Telegram connects on one tap, and a
+        // crash loop is impossible.
+        boolean previousIncomplete = false;
+        long lastSeen = 0;
+        try {
+            previousIncomplete = store.startupIncomplete();
+            lastSeen = store.lastSeenVersionCode();
+        } catch (Throwable ignored) {}
+        boolean upgradeFromOld = lastSeen == 0 && loggedIn && !items.isEmpty();
+        try { store.setLastSeenVersionCode(Math.max(appVersionCode(), 11)); }
+        catch (Throwable ignored) {}
+        if ((previousIncomplete || upgradeFromOld) && (loggedIn || hasCreds)) {
+            safeMode = true;
+            safeModeMsg = previousIncomplete
+                    ? "The app did not finish opening last time, so it opened safely "
+                      + "without connecting. Your files are safe in the TELEVAULT channel."
+                    : "The app was updated, so it opened safely first. "
+                      + "Your files are safe in the TELEVAULT channel.";
+            screen = "home";
+            render();
+        } else if (hasCreds) {
+            try { store.setStartupIncomplete(true); } catch (Throwable ignored) {}
             screen = "connecting";
             render();
-            startTd(slot);
+            // Start Telegram after the first frame is on screen, so a
+            // connection failure can never hide the whole app.
+            final int startSlot = slot;
+            liveHandler.post(() -> startTd(startSlot));
         } else {
             screen = "setup";
             render();
         }
-        checkForUpdate(false);
+        try { checkForUpdate(false); } catch (Throwable ignored) {}
     }
 
     @Override protected void onResume() {
@@ -169,6 +213,12 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         cancelPendingAutoRescan();
+        // A normal exit (back button, update install) is not a crash:
+        // clear the startup marker so the next launch connects as
+        // usual. A crash never reaches onDestroy, so the marker
+        // survives exactly the launches it must catch.
+        try { if (store != null) store.setStartupIncomplete(false); }
+        catch (Throwable ignored) {}
         if (td != null) td.close();
         super.onDestroy();
     }
@@ -332,6 +382,32 @@ public final class MainActivity extends Activity {
     }
 
     void render() {
+        try { renderInner(); }
+        catch (Throwable t) {
+            // A damaged saved value must never blank the app: show a
+            // plain fallback with a way back to Home (v1.0.10).
+            try {
+                content.removeAllViews();
+                content.setPadding(dp(18), dp(20), dp(18), dp(24));
+                add(tv("TELEVAULT", 20, TEXT, true)); space(12);
+                add(tv("Something saved on this phone could not be shown. "
+                        + "Your files are safe in the TELEVAULT channel.", 14, MUTED, false));
+                space(16);
+                Button home = primaryButton("Open Home safely");
+                add(home); fullWidth(home, 0);
+                home.setOnClickListener(v -> {
+                    safeMode = true;
+                    safeModeMsg = "The app opened safely without connecting. "
+                            + "Your files are safe in the TELEVAULT channel.";
+                    screen = "home";
+                    render();
+                });
+                navBar.setVisibility(View.GONE);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    void renderInner() {
         content.removeAllViews();
         thumbViews.clear();
         if (screen.equals("fullscreen")) content.setPadding(0, 0, 0, 0);
@@ -360,10 +436,11 @@ public final class MainActivity extends Activity {
 
     // ---------- TDLib lifecycle ----------
     void startTd(int slot) {
+      try {
         cancelPendingAutoRescan(); // re-entry/account switch re-arms one timer
         if (td != null) td.close();
         uploader = null;
-        loadLocalIndexItems();
+        try { loadLocalIndexItems(); } catch (Throwable ignored) {}
         td = new Td(this, store, slot, new Td.Listener() {
             @Override public void onAuthState(TdApi.AuthorizationState st) {
                 if (st instanceof TdApi.AuthorizationStateWaitPhoneNumber) {
@@ -386,7 +463,10 @@ public final class MainActivity extends Activity {
                 }
             }
             @Override public void onReady(long chatId) {
-                loadLocalIndexItems();
+                // Reached Home connected: this launch is healthy.
+                safeMode = false;
+                try { store.setStartupIncomplete(false); } catch (Throwable ignored) {}
+                try { loadLocalIndexItems(); } catch (Throwable ignored) {}
                 screen = "home";
                 render();
                 refreshItems(false); // background, throttled; counts update live
@@ -444,7 +524,78 @@ public final class MainActivity extends Activity {
                 if (!cancelled) maybeAutoRescan();
             }
         });
-        td.start();
+        if (!td.start()) onTdStartFailure();
+      } catch (Throwable t) {
+        onTdStartFailure();
+      }
+    }
+
+    /** Telegram could not start: stay on Home in safe mode with the
+     *  local index and counts, never crash (v1.0.10). */
+    void onTdStartFailure() {
+        safeMode = true;
+        safeModeMsg = "Telegram could not start on this phone just now. "
+                + "Your files are safe in the TELEVAULT channel. "
+                + "Try connecting again, or reset the connection.";
+        try { store.setStartupIncomplete(false); } catch (Throwable ignored) {}
+        screen = "home";
+        render();
+    }
+
+    /** Safe-mode Home button: connect now (marker set first, so a
+     *  native crash during connect reopens safe mode next launch). */
+    void tryConnectFromSafeMode() {
+        int slot = store.activeSlot();
+        if (!store.hasCreds(slot)) {
+            safeMode = false;
+            screen = "setup";
+            render();
+            toast("Enter your api_id and api_hash again to reconnect.");
+            return;
+        }
+        safeMode = false;
+        try { store.setStartupIncomplete(true); } catch (Throwable ignored) {}
+        screen = "connecting";
+        statusMsg = "Connecting to Telegram…";
+        render();
+        liveHandler.post(() -> startTd(slot));
+    }
+
+    /** Safe-mode recovery: move the possibly damaged TDLib database
+     *  aside (never delete it outright), forget its key, and log in
+     *  fresh. Channel files, settings and the local index stay. */
+    void confirmResetConnection() {
+        int slot = store.activeSlot();
+        new AlertDialog.Builder(this)
+                .setTitle("Reset connection?")
+                .setMessage("This moves the saved Telegram connection on this phone aside "
+                        + "and logs in fresh. Telegram may send a new login code. "
+                        + "Your files stay safe in the TELEVAULT channel, and your "
+                        + "settings and file list stay on this phone.")
+                .setPositiveButton("Reset connection", (d, w) -> resetConnection(slot))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    void resetConnection(int slot) {
+        try {
+            if (td != null) { td.close(); td = null; }
+            File base = new File(getFilesDir(), "tdlib" + slot);
+            if (base.exists()) {
+                File aside = new File(getFilesDir(),
+                        "tdlib" + slot + ".broken-" + System.currentTimeMillis());
+                if (!base.renameTo(aside)) deleteRecursive(base);
+            }
+            store.clearDbKey(slot);
+            safeMode = false;
+            store.setStartupIncomplete(true);
+            screen = "connecting";
+            statusMsg = "Connecting to Telegram…";
+            render();
+            liveHandler.post(() -> startTd(slot));
+        } catch (Throwable t) {
+            onTdStartFailure();
+        }
     }
 
     void switchAccount(int slot) {
@@ -594,6 +745,21 @@ public final class MainActivity extends Activity {
     // ---------- home ----------
     void renderHome() {
         header(); space(18);
+        if (safeMode) {
+            LinearLayout safe = card();
+            safe.addView(tv("Opened safely", 16, TEXT, true));
+            TextView msg = tv(safeModeMsg, 13, MUTED, false);
+            msg.setPadding(0, dp(6), 0, 0);
+            safe.addView(msg);
+            Button tryBtn = primaryButton("Try connecting again");
+            safe.addView(tryBtn); fullWidth(tryBtn, 12);
+            tryBtn.setOnClickListener(v -> tryConnectFromSafeMode());
+            Button resetBtn = ghostButton("Reset connection");
+            safe.addView(resetBtn); fullWidth(resetBtn, 10);
+            resetBtn.setOnClickListener(v -> confirmResetConnection());
+            add(safe); fullWidth(safe, 0);
+            space(12);
+        }
         int[] counts = currentCounts();
         LinearLayout hero = new LinearLayout(this);
         hero.setOrientation(LinearLayout.VERTICAL);
@@ -708,8 +874,8 @@ public final class MainActivity extends Activity {
         if (!items.isEmpty() || store.countsWhen() == 0) {
             int photos = 0, videos = 0;
             for (Td.Item it : items) {
-                if (it.kind.equals("photo")) photos++;
-                else if (it.kind.equals("video")) videos++;
+                if ("photo".equals(it.kind)) photos++;
+                else if ("video".equals(it.kind)) videos++;
             }
             if (!items.isEmpty()) return new int[]{items.size(), photos, videos};
         }
@@ -986,8 +1152,10 @@ public final class MainActivity extends Activity {
             VaultIndex.Record r = it.messageId != 0 ? byMsg.get(it.messageId) : null;
             if (r == null) r = byKey.get(Meta.dedupeKey(it.name, it.size));
             if (r == null) continue;
-            it.folder = r.folder; it.hash = r.hash;
-            it.sourceId = r.sourceId; it.mediaKey = r.mediaKey;
+            if (r.folder != null && !r.folder.isEmpty()) it.folder = r.folder;
+            if (r.hash != null) it.hash = r.hash;
+            it.sourceId = r.sourceId;
+            if (r.mediaKey != null) it.mediaKey = r.mediaKey;
             if (it.name == null || it.name.isEmpty()) it.name = r.name;
         }
     }
@@ -1602,17 +1770,20 @@ public final class MainActivity extends Activity {
         if (updateDialogShowing) return;
         final String current = appVersion();
         new Thread(() -> {
-            UpdateCheck.Result result = UpdateCheck.checkDetailed(current);
+            UpdateCheck.Result result;
+            try { result = UpdateCheck.checkDetailed(current); }
+            catch (Throwable t) { result = new UpdateCheck.Result(null, false); }
+            final UpdateCheck.Result checked = result;
             runOnUiThread(() -> {
-                if (result.newer != null) {
+                if (checked.newer != null) {
                     if (!manual) {
                         long laterUntil = getSharedPreferences("update", MODE_PRIVATE)
-                                .getLong("later_" + result.newer.version, 0);
+                                .getLong("later_" + checked.newer.version, 0);
                         if (System.currentTimeMillis() < laterUntil) return;
                     }
-                    showUpdateDialog(result.newer);
+                    showUpdateDialog(checked.newer);
                 } else if (manual) {
-                    toast(result.reached
+                    toast(checked.reached
                             ? "You are up to date (version " + current + ")."
                             : "Could not check for updates. Check your internet and try again.");
                 }
@@ -1621,7 +1792,7 @@ public final class MainActivity extends Activity {
     }
 
     void showUpdateDialog(final UpdateCheck.Release release) {
-        if (updateDialogShowing || isFinishing()) return;
+        if (updateDialogShowing || isFinishing() || isDestroyed()) return;
         updateDialogShowing = true;
         new AlertDialog.Builder(this)
                 .setTitle("New update available")

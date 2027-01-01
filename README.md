@@ -31,7 +31,7 @@ Target: Pixel 8 (arm64-v8a only in the APK).
 
 ## Build
 
-`./build-manual.sh 1.0.9 10` — manual javac + d8 + aapt2 (no Gradle).
+`./build-manual.sh 1.0.10 11` — manual javac + d8 + aapt2 (no Gradle).
 Signing key: `signing/televault.keystore` + `signing/pass.txt` — private,
 never deliver, reuse for every update.
 
@@ -91,7 +91,7 @@ never deliver, reuse for every update.
 `io.github.tdlib-android:core:0.1.7` from Maven Central, verify its
 SHA-256 is `806f46c3bb0a5dbb38282fd72ec1f89c72566f4f3363be2c6190e8814acb2a6b`,
 place it at `libs/core-0.1.7.aar`, then run
-`./build-manual.sh 1.0.9 10`. Signing keystore is private and not in git;
+`./build-manual.sh 1.0.10 11`. Signing keystore is private and not in git;
 a fresh clone must generate its own key (updates then will not install
 over Krishna's builds).
 
@@ -254,3 +254,25 @@ over Krishna's builds).
   upload-settles race, 10-second delay (no scan before, scan after,
   no stacked timers, manual immediate), no rescan while uploading,
   and concurrent queue access. Home/Settings renders inspected.
+
+## v1.0.10 (1 Jan 2027, versionCode 11)
+
+- Fail-safe startup: v1.0.9 crashed on launch every time on Krishna's
+  Pixel 8 with existing data (splash only, back to launcher). The
+  launch path had no guard around TDLib start, so any connection-start
+  failure (native/database) killed the app before Home. Now: a startup
+  marker (committed to prefs before connecting, cleared on reaching
+  Home or on normal exit) makes the next launch open Home in safe mode
+  instead of crash-looping; the first launch after upgrading from
+  <=1.0.9 also opens safe Home first. Safe Home shows counts/index and
+  offers "Try connecting again" and "Reset connection" (moves the
+  possibly damaged TDLib database aside, clears its key, logs in fresh;
+  channel files/settings/index untouched). TDLib start, callbacks,
+  update check, preview-cache and background job failures are caught
+  and reported honestly, never crash. 10-second auto-upload delay,
+  daily limit, design and English UI unchanged.
+- Tests: 199 JVM checks; 11 Robolectric tests including upgrade-state
+  safe Home (161 files, 28 folders, Bengali names, malformed index
+  lines), incomplete-startup safe Home, and TDLib-init-failure landing
+  on safe Home. Home (safe) / Settings renders inspected; Settings
+  shows version 1.0.10.
