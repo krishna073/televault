@@ -31,7 +31,7 @@ Target: Pixel 8 (arm64-v8a only in the APK).
 
 ## Build
 
-`./build-manual.sh 1.0.12 13` — manual javac + d8 + aapt2 (no Gradle).
+`./build-manual.sh 1.0.13 14` — manual javac + d8 + aapt2 (no Gradle).
 Signing key: `signing/televault.keystore` + `signing/pass.txt` — private,
 never deliver, reuse for every update.
 
@@ -54,7 +54,7 @@ never deliver, reuse for every update.
 
 ## Tests
 
-- `test/MetaTest.java` — 229 JVM checks: clean + legacy caption parsing,
+- `test/MetaTest.java` — 247 JVM checks: clean + legacy caption parsing,
   hidden index JSON round-trip/merge/throttle, dedupe keys, 2 GB limit,
   human sizes,
   phone masking, friendly errors, daily-limit logic, Asia/Dhaka date
@@ -91,7 +91,7 @@ never deliver, reuse for every update.
 `io.github.tdlib-android:core:0.1.7` from Maven Central, verify its
 SHA-256 is `806f46c3bb0a5dbb38282fd72ec1f89c72566f4f3363be2c6190e8814acb2a6b`,
 place it at `libs/core-0.1.7.aar`, then run
-`./build-manual.sh 1.0.12 13`. Signing keystore is private and not in git;
+`./build-manual.sh 1.0.13 14`. Signing keystore is private and not in git;
 a fresh clone must generate its own key (updates then will not install
 over Krishna's builds).
 
@@ -331,3 +331,26 @@ over Krishna's builds).
 - Tests: 229 JVM checks; 15 Robolectric tests including the full
   recovery ladder pausing honestly with the file still queued.
   Home/Settings renders inspected; Settings shows version 1.0.12.
+
+## v1.0.13 (1 Jan 2027, versionCode 14)
+
+- Stability only, per Krishna's two criteria: all files upload
+  properly, and uploads do not stop in the middle. No new
+  features; roadmap frozen until uploads run stable for days.
+- Auto backup demand is persistent: a transient unmet condition
+  at the 10-second entry timer (connection not ready, Wi-Fi check
+  during a Wi-Fi/LTE switch, paused empty uploader) retries every
+  30 seconds and on Wi-Fi return until a scan really runs, with
+  an honest Home waiting reason. Repeated onReady no longer
+  postpones the entry deadline. Batch end refills until the
+  daily limit or no new files, in a finally block so a toast or
+  refresh error cannot end the session.
+- Upload queue persists on the phone and restores after app
+  death without duplicating files already in the vault.
+- Connecting screen times out to safe Home (counts/list, Try
+  connecting again / Reset connection); a missed ready callback
+  still lands on Home; re-entry reuses a live connection.
+- Tests: 247 JVM checks; 19 Robolectric tests including transient
+  Wi-Fi wait retry, connecting timeout safe Home, missed ready
+  callback, and persisted queue restore. Home/Settings renders
+  inspected; Settings shows version 1.0.13.

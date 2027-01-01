@@ -563,6 +563,72 @@ public class MetaTest {
         check(Meta.WIFI_PAUSED_TEXT.contains("Wi-Fi only"),
                 "wifi pause text names the reason");
 
+        // v1.0.13 persistent auto-scan demand: transient unmet
+        // conditions retry instead of silently dropping the scan
+        // (Krishna had to press "Back up new files now" by hand).
+        check(Meta.autoScanWaitReason(true, true, true, false, false,
+                false, false, true, true) == Meta.AUTO_WAIT_READY,
+                "auto scan ready when all conditions met");
+        check(Meta.autoScanWaitReason(true, true, false, false, false,
+                false, false, true, true) == Meta.AUTO_WAIT_WIFI,
+                "auto scan waits for wifi during network switch");
+        check(Meta.autoScanWaitReason(true, false, false, false, false,
+                false, false, false, true) == Meta.AUTO_WAIT_CONNECTION,
+                "auto scan waits for telegram connection");
+        check(Meta.autoScanWaitReason(true, false, false, false, false,
+                false, true, true, true) == Meta.AUTO_WAIT_BUSY,
+                "auto scan waits while uploader busy with files");
+        check(Meta.autoScanWaitReason(true, false, false, false, false,
+                false, false, true, true) == Meta.AUTO_WAIT_READY,
+                "empty paused uploader does not block auto scan");
+        check(Meta.autoScanShouldRetry(Meta.AUTO_WAIT_WIFI)
+                && Meta.autoScanShouldRetry(Meta.AUTO_WAIT_CONNECTION)
+                && Meta.autoScanShouldRetry(Meta.AUTO_WAIT_BUSY)
+                && Meta.autoScanShouldRetry(Meta.AUTO_WAIT_PERMISSION),
+                "transient auto scan waits retry");
+        check(!Meta.autoScanShouldRetry(Meta.AUTO_WAIT_OFF)
+                && !Meta.autoScanShouldRetry(Meta.AUTO_WAIT_LIMIT),
+                "off/limit end auto scan demand honestly");
+        check(Meta.AUTO_RESCAN_RETRY_MS == 30_000L,
+                "auto scan retry interval 30 seconds");
+        check(Meta.autoScanWaitText(Meta.AUTO_WAIT_WIFI)
+                .contains("waiting for Wi-Fi"),
+                "home wait text names wifi");
+        check(Meta.autoScanWaitText(Meta.AUTO_WAIT_DELAY)
+                .contains("few seconds"),
+                "home wait text for entry delay");
+        // Repeated onReady must not postpone the entry deadline.
+        check(Meta.autoScanDeadline(50_000, 45_000, true) == 50_000,
+                "entry deadline fixed by first scheduling");
+        check(Meta.autoScanDeadline(0, 40_000, true) == 50_000,
+                "entry deadline is entry plus 10 seconds");
+        check(Meta.autoScanDeadline(0, 40_000, false) == 40_000,
+                "batch-end demand is immediate");
+        // Connecting timeout escalates to safe Home (re-entry fault).
+        check(!Meta.connectingTimedOut(0, 999_999),
+                "no connecting timeout when not connecting");
+        check(!Meta.connectingTimedOut(10_000, 10_000 + 24_999),
+                "connecting allowed its full time");
+        check(Meta.connectingTimedOut(10_000,
+                10_000 + Meta.CONNECTING_TIMEOUT_MS),
+                "connecting times out to safe home");
+
+        // Persisted queue line round-trip (app death loses nothing).
+        String qline = Meta.encodeQueueJob("/cache/a b/IMG 1.jpg",
+                "IMG 1.jpg", "DCIM/Camera", "7|100|5", "abc", 7,
+                "content://media/7", true);
+        String[] qd = Meta.decodeQueueJob(qline);
+        check(qd != null && qd[0].equals("/cache/a b/IMG 1.jpg")
+                && qd[1].equals("IMG 1.jpg")
+                && qd[2].equals("DCIM/Camera")
+                && qd[3].equals("7|100|5") && qd[5].equals("7")
+                && qd[7].equals("1"),
+                "persisted queue job round-trips");
+        check(Meta.decodeQueueJob("garbage") == null
+                && Meta.decodeQueueJob("") == null
+                && Meta.decodeQueueJob(null) == null,
+                "malformed queue lines rejected");
+
         System.out.println("ALL " + passed + " TESTS PASSED");
     }
 }

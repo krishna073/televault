@@ -89,7 +89,11 @@ public final class BackupJob extends JobService {
                         if (!cancelled && rounds < 10 && !store.dailyLimitReached()
                                 && !(store.wifiOnly() && !AutoBackup.isUnmetered(BackupJob.this))) {
                             rounds++;
-                            scanAndStart(params, store);
+                            // Persisted queue first (v1.0.13); scan refills after.
+                try { uploader.restorePersistedQueue(); }
+                catch (Throwable ignored) {}
+                if (uploader.pending() > 0) uploader.start();
+                else scanAndStart(params, store);
                             return;
                         }
                         if (totalOk > 0 || totalFailed > 0)

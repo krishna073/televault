@@ -117,6 +117,8 @@ public final class Td {
         }
     }
 
+    public boolean isClosed() { return closed; }
+
     public void close() {
         closed = true;
         ready = false;

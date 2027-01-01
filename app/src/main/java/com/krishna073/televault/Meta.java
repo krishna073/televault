@@ -536,6 +536,92 @@ public final class Meta {
         return !wifiOnly || unmetered;
     }
 
+    // ---- Persistent auto-scan demand (v1.0.13) ----
+    // v1.0.12 auto backup was one-shot: any condition unmet at the
+    // 10-second timer fire (connection not ready, Wi-Fi check during
+    // a Wi-Fi/LTE switch, uploader marked running) silently dropped
+    // the scan forever, so Krishna had to press "Back up new files
+    // now" by hand (1 Jan 2027). The demand now stays pending and
+    // retries until a scan really runs, and Home says why it waits.
+    public static final long AUTO_RESCAN_RETRY_MS = 30_000L;
+    public static final int AUTO_WAIT_READY = 0;
+    public static final int AUTO_WAIT_DELAY = 1;      // 10s entry rule
+    public static final int AUTO_WAIT_OFF = 2;
+    public static final int AUTO_WAIT_LIMIT = 3;
+    public static final int AUTO_WAIT_WIFI = 4;
+    public static final int AUTO_WAIT_CONNECTION = 5;
+    public static final int AUTO_WAIT_PERMISSION = 6;
+    public static final int AUTO_WAIT_BUSY = 7;       // scan/other queue
+
+    /** Why a pending auto scan cannot run yet (AUTO_WAIT_READY = run
+     *  it now). uploaderBusy means our own uploader is running WITH
+     *  files queued; a paused uploader with an empty queue must not
+     *  block the scan that would refill it. */
+    public static int autoScanWaitReason(boolean autoBackupOn, boolean wifiOnly,
+                                         boolean unmetered,
+                                         boolean dailyLimitReached,
+                                         boolean scanAlreadyRunning,
+                                         boolean otherUploaderRunning,
+                                         boolean uploaderBusy,
+                                         boolean connectionReady,
+                                         boolean permissionGranted) {
+        if (!autoBackupOn) return AUTO_WAIT_OFF;
+        if (dailyLimitReached) return AUTO_WAIT_LIMIT;
+        if (!connectionReady) return AUTO_WAIT_CONNECTION;
+        if (wifiOnly && !unmetered) return AUTO_WAIT_WIFI;
+        if (!permissionGranted) return AUTO_WAIT_PERMISSION;
+        if (scanAlreadyRunning || otherUploaderRunning || uploaderBusy)
+            return AUTO_WAIT_BUSY;
+        return AUTO_WAIT_READY;
+    }
+
+    /** Transient waits keep the demand pending and retry; off/limit
+     *  are Krishna's own settings and end the demand honestly. */
+    public static boolean autoScanShouldRetry(int waitReason) {
+        return waitReason != AUTO_WAIT_READY
+                && waitReason != AUTO_WAIT_OFF
+                && waitReason != AUTO_WAIT_LIMIT;
+    }
+
+    /** Honest Home line while auto backup waits (screenshot-readable). */
+    public static String autoScanWaitText(int waitReason) {
+        switch (waitReason) {
+            case AUTO_WAIT_DELAY:
+                return "Auto backup will start in a few seconds\u2026";
+            case AUTO_WAIT_WIFI:
+                return "Auto backup waiting for Wi-Fi\u2026";
+            case AUTO_WAIT_CONNECTION:
+                return "Auto backup waiting for Telegram connection\u2026";
+            case AUTO_WAIT_PERMISSION:
+                return "Auto backup needs photo/video permission";
+            case AUTO_WAIT_BUSY:
+                return "Auto backup will check again shortly\u2026";
+            default:
+                return "";
+        }
+    }
+
+    /** The 10-second entry deadline is fixed by the FIRST scheduling:
+     *  repeated onReady callbacks from a flapping connection must not
+     *  postpone auto backup forever. */
+    public static long autoScanDeadline(long existingDeadlineAt, long now,
+                                        boolean entryDelay) {
+        if (existingDeadlineAt > 0) return existingDeadlineAt;
+        return now + (entryDelay ? AUTO_UPLOAD_DELAY_MS : 0);
+    }
+
+    // ---- Connecting-screen timeout (v1.0.13) ----
+    // Leaving and re-entering could leave the app on "Connecting…"
+    // forever when the ready callback was missed or the channel
+    // lookup hung (1 Jan 2027). Connecting now escalates to safe
+    // Home; a late onReady still recovers the session by itself.
+    public static final long CONNECTING_TIMEOUT_MS = 25_000L;
+
+    public static boolean connectingTimedOut(long connectingSinceAt, long now) {
+        return connectingSinceAt > 0
+                && now - connectingSinceAt >= CONNECTING_TIMEOUT_MS;
+    }
+
     /** Honest Home status line. "All backed up" only when a real scan
      *  found nothing left to upload — not merely because nothing is
      *  uploading right now. */
@@ -618,6 +704,34 @@ public final class Meta {
 
     public static final String WIFI_PAUSED_TEXT =
             "Wi-Fi only is on \u2014 uploads paused until Wi-Fi returns.";
+
+    // ---- Persisted upload queue (v1.0.13, stability) ----
+    // The queue was memory-only: app death lost it and only a
+    // rescan refilled auto media. Jobs now persist as plain lines
+    // so the exact queue survives; one simple format, no new store.
+    public static String encodeQueueJob(String path, String name,
+                                        String folder, String mediaKey,
+                                        String hash, long sourceId,
+                                        String sourcePath,
+                                        boolean deleteAfter) {
+        return enc(path == null ? "" : path) + "\t"
+                + enc(name == null ? "" : name) + "\t"
+                + enc(folder == null ? "" : folder) + "\t"
+                + enc(mediaKey == null ? "" : mediaKey) + "\t"
+                + enc(hash == null ? "" : hash) + "\t" + sourceId + "\t"
+                + enc(sourcePath == null ? "" : sourcePath) + "\t"
+                + (deleteAfter ? "1" : "0");
+    }
+
+    /** {path,name,folder,mediaKey,hash,sourceId,sourcePath,deleteAfter}
+     *  or null for a malformed line. */
+    public static String[] decodeQueueJob(String line) {
+        if (line == null || line.isEmpty()) return null;
+        String[] p = line.split("\t", -1);
+        if (p.length < 8 || p[0].isEmpty()) return null;
+        return new String[]{dec(p[0]), dec(p[1]), dec(p[2]), dec(p[3]),
+                dec(p[4]), p[5], dec(p[6]), p[7]};
+    }
 
     static String enc(String s) {
         try { return java.net.URLEncoder.encode(s, "UTF-8"); }

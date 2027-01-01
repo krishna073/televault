@@ -219,6 +219,21 @@ public final class Store {
         p.edit().putLong("mergedIndexMessageId", id).apply();
     }
 
+    // ---- Persisted upload queue (v1.0.13): ordered lines, so the
+    // exact queue survives app death and resumes on re-entry. ----
+    public List<String> queueLines() {
+        String raw = p.getString("uploadQueue", "");
+        List<String> out = new ArrayList<>();
+        if (raw != null && !raw.isEmpty())
+            for (String line : raw.split("\n", -1))
+                if (!line.isEmpty()) out.add(line);
+        return out;
+    }
+    public void saveQueueLines(List<String> lines) {
+        p.edit().putString("uploadQueue",
+                lines == null ? "" : String.join("\n", lines)).apply();
+    }
+
     // ---- Needs attention: persistent failed uploads ----
     public static final class Failed {
         public String key = "", name = "", folder = "", reason = "";

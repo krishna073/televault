@@ -27,7 +27,7 @@ import static org.junit.Assert.assertEquals;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, qualifiers = "w412dp-h915dp",
-        manifest = "/home/hatch/workspace/televault/.build/build13/AndroidManifest.xml",
+        manifest = "/home/hatch/workspace/televault/.build/build14/AndroidManifest.xml",
         resourceDir = "/home/hatch/workspace/televault/app/src/main/res")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class RenderTest {
@@ -533,11 +533,12 @@ public class RenderTest {
         a.store.setLastAutoScan(0);
 
         a.scheduleAutoRescanOnEntry();
-        Runnable first = a.pendingAutoRescan;
-        assertNotNull(first);
-        a.scheduleAutoRescanOnEntry(); // re-entry replaces, never stacks
         assertNotNull(a.pendingAutoRescan);
-        assertTrue("timer replaced", a.pendingAutoRescan != first);
+        long entryDeadline = a.autoScanDeadlineAt;
+        a.scheduleAutoRescanOnEntry(); // repeated onReady: no postponing
+        assertNotNull(a.pendingAutoRescan);
+        assertEquals("deadline fixed by first scheduling",
+                entryDeadline, a.autoScanDeadlineAt);
         assertTrue("no scan on entry", !a.backupScanning);
 
         Robolectric.getForegroundThreadScheduler()
@@ -573,12 +574,94 @@ public class RenderTest {
     @Test public void noRescanWhileUploaderRunning() throws Exception {
         MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
         armAutoBackup(a);
+        // Busy with files queued: demand stays pending, no double scan.
+        a.uploader.add(new Uploader.Job(null, "x.jpg", "DCIM/Camera"));
         a.uploader.running = true;
         a.maybeAutoRescan();
         assertTrue("no rescan while uploading", !a.backupScanning);
-        a.uploader.running = false;
+        assertTrue("demand stays pending while busy", a.autoScanPending);
+        assertEquals(Meta.AUTO_WAIT_BUSY, a.autoScanWaitReason);
+        // Paused with an empty queue must not block the refill scan.
+        a.cancelPendingAutoRescan();
+        a.uploader.running = true;
+        // drain the queued job without running the queue
+        java.lang.reflect.Field qf = Uploader.class.getDeclaredField("queue");
+        qf.setAccessible(true);
+        ((java.util.Deque<?>) qf.get(a.uploader)).clear();
         a.maybeAutoRescan();
-        assertTrue("rescan allowed when idle", a.backupScanning);
+        assertTrue("empty paused uploader does not block scan",
+                a.backupScanning);
+    }
+
+    /** v1.0.13: a transient unmet condition (Wi-Fi check during a
+     *  network switch) keeps the demand pending and the scan runs
+     *  by itself on retry / network return — no manual press. */
+    @Test public void autoScanRetriesAfterTransientWifiWait() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        armAutoBackup(a);
+        a.store.setLastAutoScan(0);
+        a.store.setWifiOnly(true);
+        // Robolectric has no unmetered network: the Wi-Fi check fails.
+        a.maybeAutoRescan();
+        assertTrue("no scan while wifi check fails", !a.backupScanning);
+        assertTrue("demand pending, not dropped", a.autoScanPending);
+        assertEquals(Meta.AUTO_WAIT_WIFI, a.autoScanWaitReason);
+        // Wi-Fi returns: network callback retries at once.
+        a.store.setWifiOnly(false);
+        a.autoScanDeadlineAt = android.os.SystemClock.uptimeMillis();
+        a.onAutoScanNetworkChanged();
+        ShadowLooper.idleMainLooper();
+        long deadline = System.currentTimeMillis() + 5000;
+        while (a.store.lastAutoScan() == 0
+                && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50);
+            ShadowLooper.idleMainLooper();
+        }
+        assertTrue("scan ran by itself after wifi return",
+                a.store.lastAutoScan() > 0);
+        assertTrue("demand fulfilled", !a.autoScanPending);
+    }
+
+    /** v1.0.13: leaving and re-entering must not sit on Connecting
+     *  forever — timeout opens safe Home with recovery buttons. */
+    @Test public void connectingTimeoutOpensSafeHome() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        armAutoBackup(a);
+        a.screen = "connecting";
+        a.statusMsg = "Connecting\u2026";
+        a.render();
+        assertTrue(a.screen.equals("connecting"));
+        Robolectric.getForegroundThreadScheduler().advanceBy(
+                Meta.CONNECTING_TIMEOUT_MS + 10_000,
+                java.util.concurrent.TimeUnit.MILLISECONDS);
+        ShadowLooper.idleMainLooper();
+        assertTrue("safe home after connecting timeout",
+                a.screen.equals("home") && a.safeMode);
+        assertTrue("try connecting again offered",
+                hasText(a.getWindow().getDecorView(),
+                        "Try connecting again"));
+        assertTrue("reset connection offered",
+                hasText(a.getWindow().getDecorView(),
+                        "Reset connection"));
+        shot(a, "test-render-home-safe.png");
+    }
+
+    /** v1.0.13: ready state reached but callback missed on re-entry
+     *  still lands on Home via the connecting watchdog. */
+    @Test public void missedReadyCallbackStillReachesHome() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        armAutoBackup(a);
+        a.td.ready = true;
+        a.td.chatId = 12345;
+        a.screen = "connecting";
+        a.statusMsg = "Connecting\u2026";
+        a.render();
+        Robolectric.getForegroundThreadScheduler().advanceBy(
+                6_000, java.util.concurrent.TimeUnit.MILLISECONDS);
+        ShadowLooper.idleMainLooper();
+        assertTrue("home after missed ready callback",
+                a.screen.equals("home") && !a.safeMode);
+        assertTrue("auto backup demand armed", a.autoScanPending);
     }
 
     /** v1.0.9: scan threads add jobs while the main thread reads the
@@ -833,6 +916,40 @@ public class RenderTest {
         assertEquals("file not dumped into needs attention",
                 0, store.failedCount());
         up.cancel();
+    }
+
+    /** v1.0.13: the exact upload queue survives app death and
+     *  restores without duplicating files already in the vault. */
+    @Test public void persistedQueueSurvivesAppDeath() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).create().start().resume().get();
+        armAutoBackup(a);
+        File f1 = new File(a.getCacheDir(), "q1.jpg");
+        File f2 = new File(a.getCacheDir(), "q2.jpg");
+        try (FileOutputStream o = new FileOutputStream(f1)) { o.write(new byte[10]); }
+        try (FileOutputStream o = new FileOutputStream(f2)) { o.write(new byte[20]); }
+        Uploader.Job j1 = new Uploader.Job(f1, "q1.jpg", "DCIM/Camera");
+        j1.mediaKey = "1|10|1"; j1.deleteAfter = true;
+        Uploader.Job j2 = new Uploader.Job(f2, "q2.jpg", "DCIM/Camera");
+        j2.mediaKey = "2|20|1"; j2.deleteAfter = true;
+        a.uploader.add(j1);
+        a.uploader.add(j2);
+        assertEquals(2, a.store.queueLines().size());
+        // q2 actually reached the vault before the app died.
+        java.util.Set<String> idx = a.store.indexKeys();
+        idx.add(Meta.dedupeKey("q2.jpg", 20));
+        a.store.saveIndexKeys(idx);
+        // Simulate app death: brand-new uploader, same store.
+        Uploader fresh = new Uploader(a, a.td, a.store, new Uploader.Listener() {
+            @Override public void onProgress(String t, int p, int d, int total) {}
+            @Override public void onFinished(int ok, int failed, boolean cancelled) {}
+        });
+        int restored = fresh.restorePersistedQueue();
+        assertEquals("only the unsent file returns", 1, restored);
+        assertEquals(1, fresh.pending());
+        assertTrue(fresh.pendingMediaKeys().contains("1|10|1"));
+        // Restoring again never duplicates.
+        assertEquals(0, fresh.restorePersistedQueue());
+        assertEquals(1, fresh.pending());
     }
 
     /** 80 waiting camera photos in a fake MediaStore (Robolectric's

@@ -184,6 +184,63 @@ public final class Uploader {
     public void add(Job j) {
         synchronized (queueLock) { queue.add(j); }
         total++;
+        persistQueue();
+    }
+
+    /** Snapshot current + queued jobs to the store, so app death
+     *  loses nothing (v1.0.13). One writer at a time via queueLock
+     *  ordering of the snapshot itself. */
+    void persistQueue() {
+        try {
+            java.util.List<String> lines = new java.util.ArrayList<>();
+            Job cur = current;
+            if (cur != null) lines.add(encodeJob(cur));
+            synchronized (queueLock) {
+                for (Job j : queue) lines.add(encodeJob(j));
+            }
+            store.saveQueueLines(lines);
+        } catch (Throwable ignored) {}
+    }
+
+    private static String encodeJob(Job j) {
+        return Meta.encodeQueueJob(
+                j.file == null ? "" : j.file.getAbsolutePath(),
+                j.name, j.folder, j.mediaKey, j.hash, j.sourceId,
+                j.sourcePath, j.deleteAfter);
+    }
+
+    /** Restore the persisted queue after app death. Copies that no
+     *  longer exist, and files already in the vault index (sent
+     *  before death but never settled), are dropped — never a
+     *  duplicate upload. Returns how many jobs came back. */
+    public int restorePersistedQueue() {
+        int restored = 0;
+        try {
+            java.util.Set<String> index = store.indexKeys();
+            java.util.Set<String> have = pendingMediaKeys();
+            for (String line : store.queueLines()) {
+                String[] d = Meta.decodeQueueJob(line);
+                if (d == null) continue;
+                java.io.File f = new java.io.File(d[0]);
+                if (!f.exists()) continue;
+                if (index.contains(Meta.dedupeKey(d[1], f.length())))
+                    continue;
+                if (!d[3].isEmpty() && have.contains(d[3])) continue;
+                Job j = new Job(f, d[1], d[2]);
+                j.mediaKey = d[3].isEmpty() ? null : d[3];
+                j.hash = d[4].isEmpty() ? null : d[4];
+                try { j.sourceId = Long.parseLong(d[5]); }
+                catch (Exception ignored) {}
+                j.sourcePath = d[6].isEmpty() ? null : d[6];
+                j.deleteAfter = "1".equals(d[7]);
+                synchronized (queueLock) { queue.add(j); }
+                total++;
+                restored++;
+                if (j.mediaKey != null) have.add(j.mediaKey);
+            }
+            persistQueue();
+        } catch (Throwable ignored) {}
+        return restored;
     }
     public int pending() {
         synchronized (queueLock) {
@@ -223,6 +280,16 @@ public final class Uploader {
         // background while the queue runs (v1.0.11).
         UploadService.start(ctx, "Backing up…");
         next();
+    }
+
+    /** A paused uploader with an empty queue stays running=true;
+     *  when a scan refills the queue, start() would early-return
+     *  and the new files would never move. Kick it (v1.0.13). */
+    public void kickIfIdle() {
+        if (!running || cancelled || recovering) return;
+        if (current != null || queueEmpty()) return;
+        if (pausedConnection || pausedDailyLimit) { start(); return; }
+        handler.post(this::next);
     }
 
     public void cancel() {
@@ -755,6 +822,7 @@ public final class Uploader {
         } catch (Throwable ignored) {
             // Bookkeeping failure must not kill the queue.
         } finally {
+            persistQueue();
             if (wasCancel || cancelled) finish();
             else if (queueEmpty()) next();
             else handler.postDelayed(this::next, 1500); // gentle pacing
@@ -774,6 +842,9 @@ public final class Uploader {
 
     private void finish() {
         if (!running) return;
+        // Queue truly empty (or cancelled): nothing to restore.
+        try { store.saveQueueLines(new java.util.ArrayList<>()); }
+        catch (Throwable ignored) {}
         running = false;
         recovering = false;
         pausedConnection = false;

@@ -95,7 +95,7 @@ public final class MainActivity extends Activity {
             String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (v != null && !v.isEmpty()) return v;
         } catch (Exception ignored) {}
-        return "1.0.12";
+        return "1.0.13";
     }
     long appVersionCode() {
         try {
@@ -118,6 +118,18 @@ public final class MainActivity extends Activity {
      *  leaving/re-entering or switching account replaces it, and any
      *  manual upload action cancels it (manual is always immediate). */
     Runnable pendingAutoRescan = null;
+    /** Persistent auto-scan demand (v1.0.13): stays pending and
+     *  retries every 30s until a scan really runs. v1.0.12 dropped
+     *  the one-shot attempt silently when any condition was unmet
+     *  at timer fire, so auto backup never started by itself. */
+    boolean autoScanPending = false;
+    long autoScanDeadlineAt = 0;
+    int autoScanWaitReason = Meta.AUTO_WAIT_READY;
+    /** Connecting-screen watchdog (v1.0.13): re-entry could sit on
+     *  "Connecting…" forever on a missed ready callback. */
+    long connectingSinceAt = 0;
+    Runnable connectingWatchdog = null;
+    android.net.ConnectivityManager.NetworkCallback autoScanNetworkCallback = null;
     /** Fail-safe startup (v1.0.10): true when Home opened without
      *  starting Telegram because the previous launch never reached
      *  Home, this is the first launch after upgrading from a version
@@ -126,19 +138,214 @@ public final class MainActivity extends Activity {
     boolean safeMode = false;
     String safeModeMsg = "";
 
+    /** Entry demand: 10-second rule, deadline fixed by the first
+     *  scheduling — repeated onReady from a flapping connection
+     *  must not postpone auto backup forever (v1.0.13). */
     void scheduleAutoRescanOnEntry() {
-        cancelPendingAutoRescan();
-        pendingAutoRescan = () -> {
-            pendingAutoRescan = null;
-            maybeAutoRescan();
-        };
-        liveHandler.postDelayed(pendingAutoRescan, Meta.AUTO_UPLOAD_DELAY_MS);
+        requestAutoRescan(true);
     }
 
-    void cancelPendingAutoRescan() {
+    void requestAutoRescan(boolean entryDelay) {
+        autoScanPending = true;
+        autoScanDeadlineAt = Meta.autoScanDeadline(autoScanDeadlineAt,
+                android.os.SystemClock.uptimeMillis(), entryDelay);
+        armAutoScanTimer();
+        scheduleLiveRender();
+    }
+
+    private void armAutoScanTimer() {
         if (pendingAutoRescan != null) {
             liveHandler.removeCallbacks(pendingAutoRescan);
             pendingAutoRescan = null;
+        }
+        if (!autoScanPending) return;
+        long delay = Math.max(0,
+                autoScanDeadlineAt - android.os.SystemClock.uptimeMillis());
+        pendingAutoRescan = () -> {
+            pendingAutoRescan = null;
+            attemptAutoRescan();
+        };
+        liveHandler.postDelayed(pendingAutoRescan, delay);
+    }
+
+    /** Try the pending auto scan now. Any unmet transient condition
+     *  keeps the demand pending with a 30s retry and an honest Home
+     *  reason — never a silent drop (v1.0.13). */
+    void attemptAutoRescan() {
+        if (!autoScanPending) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now < autoScanDeadlineAt) {
+            autoScanWaitReason = Meta.AUTO_WAIT_DELAY;
+            armAutoScanTimer();
+            scheduleLiveRender();
+            return;
+        }
+        // Restored/queued files resume first; batch end re-demands
+        // a refill scan. Wi-Fi-only and the daily limit still hold.
+        if (uploader != null && uploader.pending() > 0 && !uploader.running
+                && td != null && td.chatId != 0) {
+            if (store.dailyLimitReached()) {
+                autoScanWaitReason = Meta.AUTO_WAIT_LIMIT;
+                autoScanDeadlineAt = now + Meta.AUTO_RESCAN_RETRY_MS;
+                armAutoScanTimer();
+                scheduleLiveRender();
+                return;
+            }
+            if (store.wifiOnly() && !AutoBackup.isUnmetered(this)) {
+                autoScanWaitReason = Meta.AUTO_WAIT_WIFI;
+                autoScanDeadlineAt = now + Meta.AUTO_RESCAN_RETRY_MS;
+                armAutoScanTimer();
+                scheduleLiveRender();
+                return;
+            }
+            autoScanPending = false;
+            autoScanDeadlineAt = 0;
+            autoScanWaitReason = Meta.AUTO_WAIT_READY;
+            uploader.start();
+            uploader.kickIfIdle();
+            scheduleLiveRender();
+            return;
+        }
+        int reason = Meta.autoScanWaitReason(
+                store.autoBackup(), store.wifiOnly(),
+                AutoBackup.isUnmetered(this), store.dailyLimitReached(),
+                backupScanning, Uploader.isOtherRunning(uploader),
+                uploader != null && uploader.running && uploader.pending() > 0,
+                td != null && td.chatId != 0,
+                AutoBackup.permissionState(this) != 0);
+        autoScanWaitReason = reason;
+        if (reason == Meta.AUTO_WAIT_READY) {
+            autoScanPending = false;
+            autoScanDeadlineAt = 0;
+            if (!backupNow(true)) {
+                // A guard raced us (Wi-Fi dropped mid-check): keep
+                // the demand and retry instead of dropping it.
+                autoScanPending = true;
+                autoScanDeadlineAt = now + Meta.AUTO_RESCAN_RETRY_MS;
+                armAutoScanTimer();
+            }
+            scheduleLiveRender();
+            return;
+        }
+        if (!Meta.autoScanShouldRetry(reason)) {
+            autoScanPending = false;
+            autoScanDeadlineAt = 0;
+            scheduleLiveRender();
+            return;
+        }
+        autoScanDeadlineAt = now + Meta.AUTO_RESCAN_RETRY_MS;
+        armAutoScanTimer();
+        scheduleLiveRender();
+    }
+
+    void cancelPendingAutoRescan() {
+        autoScanPending = false;
+        autoScanDeadlineAt = 0;
+        autoScanWaitReason = Meta.AUTO_WAIT_READY;
+        if (pendingAutoRescan != null) {
+            liveHandler.removeCallbacks(pendingAutoRescan);
+            pendingAutoRescan = null;
+        }
+    }
+
+    /** Wi-Fi returning must retry a pending auto scan at once, not
+     *  at the next 30s tick (v1.0.13). */
+    void registerAutoScanNetworkCallback() {
+        if (autoScanNetworkCallback != null) return;
+        try {
+            android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager) getSystemService(
+                            CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            autoScanNetworkCallback =
+                    new android.net.ConnectivityManager.NetworkCallback() {
+                        @Override public void onAvailable(
+                                android.net.Network n) { onAutoScanNetworkChanged(); }
+                        @Override public void onCapabilitiesChanged(
+                                android.net.Network n,
+                                android.net.NetworkCapabilities c) {
+                            onAutoScanNetworkChanged();
+                        }
+                    };
+            cm.registerDefaultNetworkCallback(autoScanNetworkCallback);
+        } catch (Throwable ignored) { autoScanNetworkCallback = null; }
+    }
+
+    void onAutoScanNetworkChanged() {
+        liveHandler.post(() -> {
+            if (td != null) td.setNetworkType(AutoBackup.networkKind(this));
+            if (autoScanPending
+                    && android.os.SystemClock.uptimeMillis() >= autoScanDeadlineAt)
+                attemptAutoRescan();
+        });
+    }
+
+    private void unregisterAutoScanNetworkCallback() {
+        if (autoScanNetworkCallback == null) return;
+        try {
+            android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager) getSystemService(
+                            CONNECTIVITY_SERVICE);
+            if (cm != null) cm.unregisterNetworkCallback(autoScanNetworkCallback);
+        } catch (Throwable ignored) {}
+        autoScanNetworkCallback = null;
+    }
+
+    /** Connecting must never be a dead end (v1.0.13): poll while the
+     *  connecting screen shows — a missed ready callback goes Home,
+     *  and after the timeout safe Home opens with counts/list and
+     *  Try connecting again / Reset connection. A late onReady
+     *  still recovers the session by itself. */
+    void armConnectingWatchdog() {
+        if (!"connecting".equals(screen)) return;
+        if (connectingSinceAt == 0)
+            connectingSinceAt = android.os.SystemClock.uptimeMillis();
+        if (connectingWatchdog != null) return;
+        connectingWatchdog = () -> {
+            connectingWatchdog = null;
+            if (!"connecting".equals(screen)) {
+                connectingSinceAt = 0;
+                return;
+            }
+            if (td != null && td.ready && td.chatId != 0) {
+                // Ready callback was missed: Home now, auto backup
+                // demand armed as on a normal onReady.
+                connectingSinceAt = 0;
+                safeMode = false;
+                try { store.setStartupIncomplete(false); }
+                catch (Throwable ignored) {}
+                screen = "home";
+                render();
+                refreshItems(false);
+                scheduleAutoRescanOnEntry();
+                return;
+            }
+            if (Meta.connectingTimedOut(connectingSinceAt,
+                    android.os.SystemClock.uptimeMillis())) {
+                connectingSinceAt = 0;
+                safeMode = true;
+                safeModeMsg = "Connecting is taking too long, so Home "
+                        + "opened safely. Your files are safe in the "
+                        + "TELEVAULT channel. If Telegram connects, this "
+                        + "screen will update by itself — or tap Try "
+                        + "connecting again.";
+                try { store.setStartupIncomplete(false); }
+                catch (Throwable ignored) {}
+                try { loadLocalIndexItems(); } catch (Throwable ignored) {}
+                screen = "home";
+                render();
+                return;
+            }
+            armConnectingWatchdog();
+        };
+        liveHandler.postDelayed(connectingWatchdog, 5_000);
+    }
+
+    void cancelConnectingWatchdog() {
+        connectingSinceAt = 0;
+        if (connectingWatchdog != null) {
+            liveHandler.removeCallbacks(connectingWatchdog);
+            connectingWatchdog = null;
         }
     }
 
@@ -152,6 +359,7 @@ public final class MainActivity extends Activity {
             } catch (Throwable ignored) {}
         }).start();
         buildShell();
+        registerAutoScanNetworkCallback();
         // Correct counts from the first frame: the persisted local index
         // is shown immediately, never a wrong "1 file" until Refresh.
         // A damaged index must never stop the app opening (v1.0.10).
@@ -203,6 +411,11 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        // Permission granted in Settings / Wi-Fi back while away:
+        // a pending auto scan retries on return (v1.0.13).
+        if (autoScanPending
+                && android.os.SystemClock.uptimeMillis() >= autoScanDeadlineAt)
+            attemptAutoRescan();
         if (pendingUpdateApk != null && pendingUpdateApk.exists()
                 && (Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls())) {
             File apk = pendingUpdateApk;
@@ -213,6 +426,8 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         cancelPendingAutoRescan();
+        cancelConnectingWatchdog();
+        unregisterAutoScanNetworkCallback();
         // A normal exit (back button, update install) is not a crash:
         // clear the startup marker so the next launch connects as
         // usual. A crash never reaches onDestroy, so the marker
@@ -430,6 +645,7 @@ public final class MainActivity extends Activity {
             default: renderConnecting(); break;
         }
         renderNav();
+        armConnectingWatchdog();
     }
 
     void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
@@ -437,7 +653,8 @@ public final class MainActivity extends Activity {
     // ---------- TDLib lifecycle ----------
     void startTd(int slot) {
       try {
-        cancelPendingAutoRescan(); // re-entry/account switch re-arms one timer
+        // A pending auto-scan demand survives (re)connect and
+        // account switch; onReady retries it (v1.0.13).
         if (td != null) td.close();
         uploader = null;
         try { loadLocalIndexItems(); } catch (Throwable ignored) {}
@@ -476,6 +693,7 @@ public final class MainActivity extends Activity {
             }
             @Override public void onReady(long chatId) {
                 // Reached Home connected: this launch is healthy.
+                cancelConnectingWatchdog();
                 safeMode = false;
                 try { store.setStartupIncomplete(false); } catch (Throwable ignored) {}
                 try { loadLocalIndexItems(); } catch (Throwable ignored) {}
@@ -499,6 +717,8 @@ public final class MainActivity extends Activity {
                 // Krishna's rule: that auto upload starts 10 seconds
                 // after entering, not instantly (31 Dec 2026).
                 scheduleAutoRescanOnEntry();
+                if (android.os.SystemClock.uptimeMillis() >= autoScanDeadlineAt)
+                    attemptAutoRescan();
             }
             @Override public void onChannelProblem(String message) {
                 screen = "problem"; problemMsg = message; render();
@@ -529,6 +749,7 @@ public final class MainActivity extends Activity {
                 handleJobSettled(success, job, size, messageId, fileId);
             }
             @Override public void onFinished(int ok, int failed, boolean cancelled) {
+              try {
                 uploadPercent = -1;
                 uploadText = cancelled ? "Upload cancelled."
                         : ok + " file(s) backed up" + (failed > 0 ? ", " + failed + " failed." : ".");
@@ -539,12 +760,20 @@ public final class MainActivity extends Activity {
                     ChannelIndexSync.maybeSync(MainActivity.this, td, store, null);
                 scheduleLiveRender();
                 refreshItems(false);
-                // A batch can end before the daily allowance does (the
-                // 200 MB copy budget queues in chunks): rescan and keep
-                // going until the limit or a scan finds nothing left.
+              } finally {
+                // A batch can end before the daily allowance does
+                // (the 200 MB copy budget queues in chunks): refill
+                // until the limit or a scan finds nothing left.
+                // In finally, so a toast/refresh error can never
+                // silently end the session (12:56 field evidence:
+                // 242 files, Today 75/100, uploads stopped).
                 if (!cancelled) maybeAutoRescan();
+              }
             }
         });
+        // Exact queue survives app death (v1.0.13): restore it;
+        // the entry auto-scan demand starts it after 10 seconds.
+        try { uploader.restorePersistedQueue(); } catch (Throwable ignored) {}
         if (!td.start()) onTdStartFailure();
       } catch (Throwable t) {
         onTdStartFailure();
@@ -572,6 +801,23 @@ public final class MainActivity extends Activity {
             screen = "setup";
             render();
             toast("Enter your api_id and api_hash again to reconnect.");
+            return;
+        }
+        // Reuse a connection that is already up or still coming up
+        // instead of tearing it down and wedging on Connecting
+        // (v1.0.13 re-entry fault).
+        if (td != null && td.slot == slot && td.ready && td.chatId != 0) {
+            safeMode = false;
+            screen = "home";
+            render();
+            scheduleAutoRescanOnEntry();
+            return;
+        }
+        if (td != null && td.slot == slot && !td.isClosed()) {
+            safeMode = false;
+            screen = "connecting";
+            statusMsg = "Connecting to Telegram…";
+            render();
             return;
         }
         safeMode = false;
@@ -794,6 +1040,13 @@ public final class MainActivity extends Activity {
                 scanning || backupScanning, store.autoBackup(),
                 store.dailyLimitReached(), store.lastAutoScan(),
                 store.lastScanNewFiles(), store.lastScanError()), 12, MUTED, false));
+        if (autoScanPending && uploadPercent < 0 && !backupScanning) {
+            String wait = Meta.autoScanWaitText(
+                    android.os.SystemClock.uptimeMillis() < autoScanDeadlineAt
+                            ? Meta.AUTO_WAIT_DELAY : autoScanWaitReason);
+            if (!wait.isEmpty())
+                left.addView(tv(wait, 12, SKY, false));
+        }
         left.addView(tv(String.format(Locale.US, "%,d", counts[0]), 30, TEXT, true));
         String when = store.countsWhen() > 0
                 ? "files · checked " + new SimpleDateFormat("d MMM, h:mm a", Locale.US)
@@ -2474,6 +2727,7 @@ public final class MainActivity extends Activity {
         c2.addView(toggleRow("Wi-Fi only (never use mobile data)", store.wifiOnly(), v -> {
             store.setWifiOnly(v);
             BackupJob.schedule(this, store);
+            if (autoScanPending) attemptAutoRescan();
         }));
         Button now = ghostButton("Back up new files now");
         c2.addView(now); fullWidth(now, 12);
@@ -2583,7 +2837,12 @@ public final class MainActivity extends Activity {
 
     void setAutoBackup(boolean on) {
         store.setAutoBackup(on);
-        if (on) requestMediaPermissions();
+        if (on) {
+            requestMediaPermissions();
+            requestAutoRescan(false);
+        } else {
+            cancelPendingAutoRescan();
+        }
         BackupJob.schedule(this, store);
         toast(on ? "Auto backup is on" + (store.wifiOnly() ? " (Wi-Fi only)." : ".")
                 : "Auto backup is off.");
@@ -2594,36 +2853,35 @@ public final class MainActivity extends Activity {
      *  folders and queue up to today's remaining allowance. No toasts,
      *  no permission prompts — manual "Back up new files now" keeps
      *  those. Respects auto-backup, Wi-Fi-only and the daily limit. */
+    /** Batch-end / refill demand: immediate, but under the same
+     *  persistent retry rule — a transient unmet condition keeps
+     *  it pending instead of dropping it (v1.0.13). The entry
+     *  10-second deadline, if still ahead, is honoured. */
     void maybeAutoRescan() {
-        if (td == null || td.chatId == 0 || uploader == null) return;
-        // Never silent-rescan while our own uploader is already running
-        // (batch end rescans anyway) or another uploader holds the queue.
-        if (!Meta.shouldAutoRescan(store.autoBackup(), store.wifiOnly(),
-                AutoBackup.isUnmetered(this), store.dailyLimitReached(),
-                backupScanning,
-                uploader.running || Uploader.isOtherRunning(uploader))) return;
-        if (AutoBackup.permissionState(this) == 0) return;
-        backupNow(true);
+        requestAutoRescan(false);
+        if (android.os.SystemClock.uptimeMillis() >= autoScanDeadlineAt)
+            attemptAutoRescan();
     }
 
     void backupNow() { backupNow(false); }
 
-    void backupNow(boolean silent) {
+    /** Returns true when a scan actually started. */
+    boolean backupNow(boolean silent) {
         if (backupScanning) {
             if (!silent) toast("Already checking all folders…");
-            return;
+            return false;
         }
         if (Uploader.isOtherRunning(uploader)) {
             if (!silent) toast("Auto backup is already running in the background.");
-            return;
+            return false;
         }
         if (td == null || td.chatId == 0) {
             if (!silent) toast("Wait until the vault is ready.");
-            return;
+            return false;
         }
         if (store.wifiOnly() && !AutoBackup.isUnmetered(this)) {
             if (!silent) toast("Wi-Fi only is on and this connection is metered, so nothing was uploaded.");
-            return;
+            return false;
         }
         if (!silent) {
             // Manual means now: the 10-second entry timer is moot.
@@ -2633,6 +2891,7 @@ public final class MainActivity extends Activity {
         }
         backupScanning = true;
         scheduleLiveRender();
+        final boolean silentScan = silent;
         new Thread(() -> {
             AutoBackup.ScanResult r = null;
             String scanError = null;
@@ -2660,12 +2919,33 @@ public final class MainActivity extends Activity {
                     if (!silent) screen = "home";
                     renderPreservingScroll();
                     uploader.start();
+                    uploader.kickIfIdle();
+                } else if (uploader.pending() > 0) {
+                    // Files already queued behind a paused uploader:
+                    // make sure they actually move.
+                    uploader.start();
+                    uploader.kickIfIdle();
+                    renderPreservingScroll();
                 } else {
                     // Honest status (last scan) shows on Home/Settings.
                     renderPreservingScroll();
+                    // Nothing queued this scan but uploadable files
+                    // remain (copy-cache cap): demand again shortly
+                    // instead of stopping mid-day. Files that can
+                    // never queue (too big / unreadable) do not loop.
+                    if (silentScan && result.newFiles > 0
+                            && result.tooBig + result.copyFailed
+                                    < result.newFiles
+                            && !store.dailyLimitReached()) {
+                        autoScanPending = true;
+                        autoScanDeadlineAt = android.os.SystemClock.uptimeMillis()
+                                + Meta.AUTO_RESCAN_RETRY_MS;
+                        armAutoScanTimer();
+                    }
                 }
             });
         }).start();
+        return true;
     }
 
     void confirmLogout() {
